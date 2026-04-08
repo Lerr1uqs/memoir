@@ -1,6 +1,6 @@
 ---
 name: memoir
-description: Use this project as a local markdown memory manager for small, non-vector memories. Trigger when asked to store, search, list, update, delete, or import local notes through the memoir CLI or its Rust service layer.
+description: Use this project as a local markdown memory manager backed only by `.memoir/**/*.md`. Trigger when asked to add, list, search, update, remove, or validate small local memories through the memoir CLI.
 ---
 
 # Memoir Skill
@@ -11,75 +11,72 @@ Use this skill when the task is to store or retrieve small local memories in thi
 
 - Persist short project knowledge as Markdown memories
 - Search existing local notes for an agent
-- Import a directory of Markdown files
-- Update or delete existing memories
-- Inspect tags or storage stats
+- Update a memory's frontmatter or body
+- Delete a memory by `id`
+- Validate the entire `.memoir` tree with `check`
 
 Do not use this skill for:
 
 - vector search
-- remote knowledge sync
+- remote sync
 - large document corpora
-- long-form semantic retrieval design
+- semantic retrieval design
+
+## Current Contract
+
+- Storage root is `./.memoir` by default
+- `--root` points to the `.memoir` directory itself
+- The only source of truth is `.memoir/**/*.md`
+- Supported frontmatter fields are `title`, `date`, `summary`
+- `category` is the directory path, not a frontmatter field
+- `search` only matches the body, case-insensitive, with OR semantics across keywords
 
 ## Preferred Workflow
 
-1. Use `MEMOIR_ROOT=/path ...` or `--root /path` to avoid writing into an unexpected store.
-2. If the binary is not installed, run via `cargo run -- ...` from repo root.
-3. Prepare UTF-8 Markdown input files.
-4. Use `memoir add` for one file and `memoir import` for many files.
-5. Use `memoir search` first, then `memoir show <id>` for the full entry.
-6. Use `memoir update` instead of manual DB edits.
-7. Use `memoir delete` to remove both DB state and rendered doc copies.
-
-## Input Rules
-
-- Supported frontmatter fields: `title`, `summary`, `source`, `date`, `tag`, `tags`
-- `tag` and `tags` cannot coexist
-- Unsupported frontmatter fields are rejected
-- Empty content is rejected
-- Invalid UTF-8 files fail fast
-- Query terms are split on whitespace
+1. Run `memoir search --keywords ...` to discover relevant paths.
+2. Read the returned `.memoir/.../*.md` path directly.
+3. If editing by hand, run `memoir check` afterward.
+4. Use `memoir add` for new memories and `memoir update` for controlled edits.
 
 ## Useful Commands
 
-Single add:
+Create a memory:
 
 ```bash
-memoir add --title "Thread 约定" --tags thread --content ./note.md
+memoir add \
+  --filepath ./note.md \
+  --title "Borrow checker notes" \
+  --date "2026-04-08 21:00:00" \
+  --category rust/core
 ```
 
-Search and inspect:
+Search and inspect paths:
 
 ```bash
-memoir search "thread message" --tags thread --limit 5
-memoir show 5fb13029
+memoir search --keywords borrow checker --limit 5
+memoir list --category rust --sort-by date
 ```
 
-Update and clear tags:
+Update or remove:
 
 ```bash
-memoir update 5fb13029 --content ./revised.md --tags revised
-memoir update 5fb13029 --clear-tags
+memoir update --id 8a174fba --summary "revised summary"
+memoir remove --id 8a174fba
 ```
 
-Batch import:
+Validate:
 
 ```bash
-memoir import ./notes --pattern "**/*.md" --tags imported
+memoir check
 ```
-
-## Implementation Notes
-
-- Current default retriever: `SQLite FTS5`
-- `TF-IWF` retriever is only a placeholder and is not implemented
-- Storage is local SQLite plus rendered Markdown copies under `docs/`
 
 ## If You Need To Change Code
 
-Read `AGENTS.md` first. Keep changes inside the current project boundary:
+Read `AGENTS.md` first. Keep the project inside its current boundary:
 
-- small local memories
-- strict parsing
-- agent-friendly CLI output
-- non-embedding retrieval
+- file-backed
+- local-only
+- strict frontmatter validation
+- agent-friendly path output
+- no SQLite
+- no embeddings

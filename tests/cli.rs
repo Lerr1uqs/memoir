@@ -5,7 +5,7 @@ use tempfile::tempdir;
 fn stdout_of(dir: &tempfile::TempDir, args: &[&str]) -> String {
     let output = Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
+        .current_dir(dir.path())
         .args(args)
         .output()
         .unwrap();
@@ -13,7 +13,7 @@ fn stdout_of(dir: &tempfile::TempDir, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn first_id_from_output(stdout: &str) -> String {
+fn first_ranked_id(stdout: &str) -> String {
     stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("ID: "))
@@ -21,184 +21,319 @@ fn first_id_from_output(stdout: &str) -> String {
         .to_string()
 }
 
+fn added_id(stdout: &str) -> String {
+    first_ranked_id(stdout)
+}
+
+fn is_short_id(value: &str) -> bool {
+    value.len() == 8
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+}
+
 #[test]
-fn cli_add_list_show_round_trip() {
+fn cli_init_add_list_search_and_remove_round_trip() {
     let dir = tempdir().unwrap();
     let note = dir.path().join("note.md");
-    std::fs::write(&note, "# CLI title\n\nbody").unwrap();
+    std::fs::write(&note, "borrow checker and ownership").unwrap();
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["add", "--content"])
-        .arg(&note)
+        .current_dir(dir.path())
+        .arg("init")
         .assert()
         .success()
-        .stdout(predicate::str::contains("added"));
+        .stdout(predicate::str::contains("initialized .memoir"));
+
+    let add_output = Command::cargo_bin("memoir")
+        .unwrap()
+        .current_dir(dir.path())
+        .args([
+            "add",
+            "--filepath",
+            "note.md",
+            "--title",
+            "Borrow checker note",
+            "--date",
+            "2026-04-08 21:00:00",
+            "--category",
+            "rust/core",
+        ])
+        .output()
+        .unwrap();
+    assert!(add_output.status.success());
+    let add_stdout = String::from_utf8(add_output.stdout).unwrap();
+    let id = added_id(&add_stdout);
+    assert!(is_short_id(&id));
+    assert!(add_stdout.contains("已添加: Borrow checker note"));
+    assert!(add_stdout.contains("    ID: "));
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
+        .current_dir(dir.path())
         .arg("list")
         .assert()
         .success()
-        .stdout(predicate::str::contains("CLI title"));
-
-    let stdout = stdout_of(&dir, &["list"]);
-    let id = first_id_from_output(&stdout);
+        .stdout(predicate::str::contains("Borrow checker note"))
+        .stdout(predicate::str::contains(".memoir/rust/core/"));
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["show", &id])
+        .current_dir(dir.path())
+        .args(["search", "--keywords", "borrow"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("title: CLI title"))
-        .stdout(predicate::str::contains("body"));
+        .stdout(predicate::str::contains("Borrow checker note (score:"))
+        .stdout(predicate::str::contains("    ID:"))
+        .stdout(predicate::str::contains(&id));
+
+    Command::cargo_bin("memoir")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["remove", "--id", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("已删除: Borrow checker note"));
+
+    let listed_after = stdout_of(&dir, &["list"]);
+    assert!(!listed_after.contains("Borrow checker note"));
 }
 
 #[test]
-fn cli_import_and_stats_report_failures() {
+fn cli_init_accepts_project_path_argument() {
     let dir = tempdir().unwrap();
-    let import_dir = dir.path().join("import");
-    std::fs::create_dir_all(&import_dir).unwrap();
-    std::fs::write(import_dir.join("good.md"), "content").unwrap();
-    std::fs::write(import_dir.join("bad.md"), "---\nunknown: true\n---\nbody").unwrap();
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .arg("import")
-        .arg(&import_dir)
+        .current_dir(dir.path())
+        .args(["init", "."])
         .assert()
         .success()
-        .stdout(predicate::str::contains("imported: 1"))
-        .stderr(predicate::str::contains("unsupported frontmatter field"));
+        .stdout(predicate::str::contains("initialized .memoir"));
 
-    Command::cargo_bin("memoir")
-        .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .arg("stats")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("memories: 1"));
+    assert!(dir.path().join(".memoir").is_dir());
 }
 
 #[test]
-fn cli_long_sequence_add_search_add_delete_search_and_stats() {
+fn cli_update_moves_category_and_replaces_body() {
     let dir = tempdir().unwrap();
-    let first = dir.path().join("first.md");
-    let second = dir.path().join("second.md");
-    std::fs::write(&first, "ownership rules in rust").unwrap();
-    std::fs::write(&second, "ownership across async tasks").unwrap();
+    std::fs::write(dir.path().join("initial.md"), "alpha sequence").unwrap();
+    std::fs::write(dir.path().join("replacement.md"), "omega sequence updated").unwrap();
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["add", "--title", "First", "--content"])
-        .arg(&first)
+        .current_dir(dir.path())
+        .arg("init")
         .assert()
-        .success()
-        .stdout(predicate::str::contains("added"));
+        .success();
 
-    let first_list = stdout_of(&dir, &["list"]);
-    let first_id = first_id_from_output(&first_list);
+    let add_stdout = stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "initial.md",
+            "--title",
+            "Initial",
+            "--date",
+            "2026-04-08 21:00:00",
+            "--category",
+            "draft",
+        ],
+    );
+    let id = added_id(&add_stdout);
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["search", "ownership"])
+        .current_dir(dir.path())
+        .args([
+            "update",
+            "--id",
+            &id,
+            "--title",
+            "Updated",
+            "--summary",
+            "manual summary",
+            "--date",
+            "2026-04-08 22:00:00",
+            "--category",
+            "published/final",
+            "--filepath",
+            "replacement.md",
+        ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("First"))
-        .stdout(predicate::str::contains("score:"));
+        .stdout(predicate::str::contains("已更新: Updated"))
+        .stdout(predicate::str::contains("    路径: .memoir/published/final/"));
 
-    Command::cargo_bin("memoir")
-        .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["add", "--title", "Second", "--content"])
-        .arg(&second)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("added"));
-
-    Command::cargo_bin("memoir")
-        .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["search", "ownership"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("First"))
-        .stdout(predicate::str::contains("Second"));
-
-    Command::cargo_bin("memoir")
-        .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["delete", &first_id])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("deleted"));
-
-    let search_after_delete = stdout_of(&dir, &["search", "ownership"]);
-    assert!(!search_after_delete.contains("First"));
-    assert!(search_after_delete.contains("Second"));
-
-    Command::cargo_bin("memoir")
-        .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .arg("stats")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("memories: 1"));
+    let search_stdout = stdout_of(&dir, &["search", "--keywords", "omega"]);
+    assert!(search_stdout.contains("Updated"));
+    assert!(!search_stdout.contains("Initial"));
 }
 
 #[test]
-fn cli_long_sequence_update_search_list_and_tags_stays_consistent() {
+fn cli_list_supports_sorting_and_category_filter() {
     let dir = tempdir().unwrap();
-    let original = dir.path().join("original.md");
-    let updated = dir.path().join("updated.md");
-    std::fs::write(&original, "alpha base note").unwrap();
+    std::fs::write(dir.path().join("a.md"), "body a").unwrap();
+    std::fs::write(dir.path().join("b.md"), "body b").unwrap();
+    std::fs::write(dir.path().join("c.md"), "body c").unwrap();
+
+    stdout_of(&dir, &["init"]);
+    stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "a.md",
+            "--title",
+            "Zulu",
+            "--date",
+            "2026-04-08 21:00:00",
+            "--category",
+            "cat/a",
+        ],
+    );
+    stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "b.md",
+            "--title",
+            "Alpha",
+            "--date",
+            "2026-04-08 22:00:00",
+            "--category",
+            "cat/a/deep",
+        ],
+    );
+    stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "c.md",
+            "--title",
+            "Middle",
+            "--date",
+            "2026-04-08 20:00:00",
+            "--category",
+            "cat/b",
+        ],
+    );
+
+    let filtered = stdout_of(
+        &dir,
+        &["list", "--category", "cat/a", "--sort-by", "title", "--limit", "10"],
+    );
+    assert!(filtered.contains("Alpha"));
+    assert!(filtered.contains("Zulu"));
+    assert!(!filtered.contains("Middle"));
+    assert!(filtered.contains("    路径: .memoir/"));
+    assert!(filtered.contains("    摘要: "));
+    assert!(filtered.contains("    时间: "));
+}
+
+#[test]
+fn cli_check_reports_precise_errors() {
+    let dir = tempdir().unwrap();
+    stdout_of(&dir, &["init"]);
+    std::fs::create_dir_all(dir.path().join(".memoir/bad/path")).unwrap();
     std::fs::write(
-        &updated,
-        "---\ntitle: Updated title\nsummary: updated summary\ntag:\n  - rewritten\n---\nomega rewritten body",
+        dir.path().join(".memoir/bad/path/not-a-uuid.md"),
+        "---\ntitle: Broken\nsummary: ok\n---\nbody",
     )
     .unwrap();
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["add", "--title", "Original", "--tags", "draft", "--content"])
-        .arg(&original)
+        .current_dir(dir.path())
+        .arg("check")
         .assert()
-        .success();
+        .failure()
+        .stderr(predicate::str::contains("ERROR path=.memoir/bad/path/not-a-uuid.md"))
+        .stderr(predicate::str::contains("field=id"))
+        .stderr(predicate::str::contains("field=date"));
+}
 
-    let listed_before = stdout_of(&dir, &["list"]);
-    let id = first_id_from_output(&listed_before);
-    assert!(listed_before.contains("Original"));
+#[test]
+fn cli_long_sequence_multiple_rounds_stay_consistent() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("one.md"), "thread sequence one").unwrap();
+    std::fs::write(dir.path().join("two.md"), "thread sequence two").unwrap();
+    std::fs::write(dir.path().join("three.md"), "agent repair path").unwrap();
+
+    stdout_of(&dir, &["init"]);
+
+    let first = stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "one.md",
+            "--title",
+            "One",
+            "--date",
+            "2026-04-08 21:00:00",
+            "--category",
+            "ops",
+        ],
+    );
+    let first_id = added_id(&first);
+
+    let second = stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "two.md",
+            "--title",
+            "Two",
+            "--date",
+            "2026-04-08 21:10:00",
+            "--category",
+            "ops",
+        ],
+    );
+    let second_id = added_id(&second);
+
+    let initial_search = stdout_of(&dir, &["search", "--keywords", "thread", "--category", "ops"]);
+    assert!(initial_search.contains("One (score:"));
+    assert!(initial_search.contains("Two (score:"));
+
+    stdout_of(
+        &dir,
+        &[
+            "update",
+            "--id",
+            &first_id,
+            "--title",
+            "One updated",
+            "--category",
+            "ops/fixed",
+            "--filepath",
+            "three.md",
+        ],
+    );
+
+    let repair_search = stdout_of(&dir, &["search", "--keywords", "repair"]);
+    assert!(repair_search.contains("One updated (score:"));
+    assert!(!repair_search.contains("Two"));
+
+    stdout_of(&dir, &["remove", "--id", &second_id]);
+    let listed = stdout_of(&dir, &["list", "--category", "ops"]);
+    assert!(listed.contains("One updated"));
+    assert!(!listed.contains("Two"));
+
+    let remaining_id = first_ranked_id(&listed);
+    assert_eq!(remaining_id, first_id);
 
     Command::cargo_bin("memoir")
         .unwrap()
-        .env("MEMOIR_ROOT", dir.path())
-        .args(["update", &id, "--content"])
-        .arg(&updated)
-        .args(["--tags", "published"])
+        .current_dir(dir.path())
+        .arg("check")
         .assert()
         .success()
-        .stdout(predicate::str::contains("updated"));
-
-    let alpha_search = stdout_of(&dir, &["search", "alpha"]);
-    assert!(!alpha_search.contains("Updated title"));
-
-    let omega_search = stdout_of(&dir, &["search", "omega", "--tags", "published"]);
-    assert!(omega_search.contains("Updated title"));
-
-    let listed_after = stdout_of(&dir, &["list", "--tags", "published"]);
-    assert!(listed_after.contains("Updated title"));
-    assert!(listed_after.contains("published"));
-    assert!(listed_after.contains("rewritten"));
-
-    let tags_output = stdout_of(&dir, &["tags"]);
-    assert!(tags_output.contains("published\t1"));
-    assert!(tags_output.contains("rewritten\t1"));
-    assert!(!tags_output.contains("draft\t1"));
+        .stdout(predicate::str::contains("ok: 1 files checked"));
 }

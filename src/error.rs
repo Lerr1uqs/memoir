@@ -1,7 +1,10 @@
 use std::io;
 use std::path::PathBuf;
+use std::string::FromUtf8Error;
 
 use thiserror::Error;
+
+use crate::model::IssueList;
 
 #[derive(Debug, Error)]
 pub enum MemoirError {
@@ -11,43 +14,33 @@ pub enum MemoirError {
         #[source]
         source: io::Error,
     },
-    #[error("database error: {0}")]
-    Database(#[from] rusqlite::Error),
-    #[error("frontmatter yaml error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
-    #[error("frontmatter is missing a closing '---' delimiter")]
-    UnterminatedFrontmatter,
-    #[error("frontmatter must be a YAML mapping")]
-    FrontmatterMustBeMapping,
-    #[error("frontmatter keys must be strings")]
-    InvalidFrontmatterKey,
-    #[error("unsupported frontmatter field(s): {0}")]
-    UnsupportedFrontmatterFields(String),
-    #[error("frontmatter cannot contain both 'tag' and 'tags'")]
-    ConflictingTagFields,
-    #[error("frontmatter field '{field}' has unsupported type; expected {expected}")]
-    InvalidFrontmatterType {
-        field: &'static str,
-        expected: &'static str,
-    },
-    #[error("date '{value}' is not in a supported format")]
+    #[error("file at {path} is not valid UTF-8")]
+    InvalidUtf8 { path: PathBuf },
+    #[error("memoir root does not exist: {root}")]
+    RootNotFound { root: PathBuf },
+    #[error("memoir root is not a directory: {root}")]
+    RootNotDirectory { root: PathBuf },
+    #[error("memory id was not found: {id}")]
+    MemoryNotFound { id: String },
+    #[error("memory id is invalid: {id}")]
+    InvalidId { id: String },
+    #[error("date '{value}' must use format YYYY-MM-DD HH:MM:SS")]
     InvalidDate { value: String },
-    #[error("memory content is empty")]
-    EmptyContent,
-    #[error("memory title is empty")]
+    #[error("category '{value}' is invalid")]
+    InvalidCategory { value: String },
+    #[error("title cannot be empty")]
     EmptyTitle,
-    #[error("search query is empty")]
-    EmptyQuery,
+    #[error("no search keywords were provided")]
+    EmptyKeywords,
     #[error("update request does not change any fields")]
     EmptyUpdate,
-    #[error("memory id prefix '{prefix}' was not found")]
-    IdPrefixNotFound { prefix: String },
-    #[error("memory id prefix '{prefix}' is ambiguous")]
-    AmbiguousIdPrefix { prefix: String },
-    #[error("pattern '{pattern}' is invalid: {message}")]
-    InvalidPattern { pattern: String, message: String },
-    #[error("home directory is unavailable; pass --root explicitly")]
-    HomeDirectoryUnavailable,
+    #[error("options '{first}' and '{second}' cannot be used together")]
+    ConflictingOptions {
+        first: &'static str,
+        second: &'static str,
+    },
+    #[error("{0}")]
+    ValidationFailed(IssueList),
 }
 
 impl MemoirError {
@@ -56,6 +49,10 @@ impl MemoirError {
             path: path.into(),
             source,
         }
+    }
+
+    pub fn invalid_utf8(path: impl Into<PathBuf>, _source: FromUtf8Error) -> Self {
+        Self::InvalidUtf8 { path: path.into() }
     }
 }
 

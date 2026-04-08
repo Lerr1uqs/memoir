@@ -4,11 +4,12 @@ This file guides agents contributing code or documentation to `memoir`.
 
 ## Purpose
 
-`memoir` is a local, lightweight, non-vector memory manager for small Markdown documents. It is designed for short notes, project conventions, technical reminders, and other compact knowledge fragments that need deterministic local storage and retrieval.
+`memoir` is a local, lightweight, non-vector memory manager for small Markdown documents. It is designed for short notes, project conventions, technical reminders, and other compact knowledge fragments that benefit from deterministic local storage and retrieval.
 
 Project priorities:
 
 - local-first
+- file-first
 - small-memory-first
 - Markdown as the human-facing source format
 - deterministic CLI behavior
@@ -24,15 +25,24 @@ Do not casually expand this project into:
 - a multi-user web product
 - a large-scale document platform
 - a general semantic search framework
+- a dual-state database plus file mirror
 
 The intended operating range is:
 
-- local SQLite
+- one local `.memoir/` tree
 - short Markdown memories
 - small to moderate corpus sizes
 - agent-facing CLI workflows
 
-If a change pushes the project outside that boundary, call it out explicitly before implementing it.
+## Storage Contract
+
+The storage contract is now file-backed and singular:
+
+- one `.memoir/` directory
+- one Markdown file per memory
+- `.memoir/**/*.md` is the only source of truth
+
+There is no SQLite layer anymore. Do not reintroduce one unless the project scope is intentionally changed.
 
 ## Product Shape
 
@@ -41,64 +51,53 @@ The product has two public faces:
 1. CLI for humans and agents
 2. Rust library modules that back the CLI
 
-The storage contract is local and simple:
+Current command set:
 
-- one SQLite database
-- one rendered Markdown copy per memory under `docs/`
+- `init`
+- `add`
+- `remove`
+- `list`
+- `update`
+- `search`
+- `check`
+
+Removed commands should stay removed unless there is a strong reason:
+
+- `show`
+- `import`
+- `tags`
+- `stats`
 
 ## Architecture
 
 Current module split:
 
 - `src/cli.rs`
-  - CLI parsing and output formatting
+  - CLI parsing
   - command dispatch
+  - output formatting
 - `src/service.rs`
-  - application orchestration
-  - add/search/update/delete/import flows
-  - writes rendered Markdown copies
-- `src/storage.rs`
-  - SQLite schema and queries
-  - memory persistence, tag persistence, FTS table maintenance
+  - filesystem-backed orchestration
+  - add/list/update/remove/search/check flows
+  - path handling
+  - sorting and keyword scoring
 - `src/frontmatter.rs`
-  - Markdown parsing
-  - YAML frontmatter validation
-  - title, summary, date, tag normalization
-- `src/retriever.rs`
-  - retrieval abstraction
-  - `Retriever` trait
-  - current `SqliteFtsRetriever`
-  - placeholder `TfIwfRetriever`
+  - strict frontmatter parsing
+  - Markdown rendering
+  - summary generation
+  - date validation
 - `src/model.rs`
   - request/response/domain structs
+  - check issue/report structs
 - `src/error.rs`
   - project error types
 
 High-level flow:
 
-1. CLI parses user input
-2. `MemoirService` coordinates file parsing and repository operations
-3. `Repository` persists rows and keeps FTS state in sync
-4. `Retriever` implementation performs the actual search
-5. CLI renders structured output for humans and agents
-
-## Retrieval Rules
-
-Retrieval must remain pluggable.
-
-Current rule set:
-
-- all retrieval logic goes behind `Retriever`
-- `MemoirService` should depend on the trait, not on a concrete search engine
-- SQLite FTS is the current default
-- new retrievers must preserve observable CLI behavior where practical
-
-If implementing `TfIwfRetriever` or a future retriever:
-
-- keep the trait contract stable unless there is a strong reason
-- add dedicated retriever tests
-- ensure tag filtering semantics stay aligned
-- do not introduce embeddings or vector dependencies unless the project scope is intentionally changed
+1. CLI resolves the memoir root
+2. `MemoirService` reads or writes `.memoir/**/*.md`
+3. `frontmatter` validates file structure
+4. CLI renders agent-friendly output with `id`, `title`, `path`, `summary`, `date`
 
 ## Parsing Rules
 
@@ -107,11 +106,8 @@ Frontmatter is intentionally strict.
 Supported fields:
 
 - `title`
-- `summary`
-- `source`
 - `date`
-- `tag`
-- `tags`
+- `summary`
 
 Behavioral expectations:
 
@@ -120,9 +116,39 @@ Behavioral expectations:
 - non-string mapping keys should fail
 - bad field types should fail
 - empty content should fail
-- `tag` and `tags` together should fail
+- missing frontmatter should fail
+- invalid UTF-8 should fail
 
-Do not silently accept bad input just to be forgiving. The project is supposed to be reliable for downstream agents.
+`category` is not a frontmatter field. It is derived from the file path under `.memoir/`.
+
+## Category Rules
+
+Category is the directory path below `.memoir/` and above the file name.
+
+Each path segment must:
+
+- contain only `a-z`, `0-9`, `-`
+- not be empty
+- not be `.` or `..`
+
+Examples:
+
+- valid: `security`
+- valid: `security/binary`
+- invalid: `security//binary`
+- invalid: `security/../binary`
+- invalid: `安全/二进制`
+
+## Search Rules
+
+Search behavior is intentionally simple:
+
+- search only the body
+- keywords are ORed
+- matching is case-insensitive
+- output remains stable and agent-readable
+
+Do not add embeddings, semantic ranking layers, or heavyweight indexing without explicitly changing project scope.
 
 ## CLI Rules
 
@@ -137,20 +163,20 @@ Keep it:
 Be cautious when changing:
 
 - search result layout
-- list layout
-- `show` output format
-- error phrasing that tests rely on
-- short-ID behavior
+- list result layout
+- `check` error format
+- `id` display format
+- printed `path` semantics
 
 ## Contribution Expectations
 
 When making a change:
 
-1. preserve the local, lightweight, non-vector scope
+1. preserve the local, lightweight, file-backed scope
 2. prefer extending existing modules over adding unnecessary layers
-3. keep parsing, storage, service, and CLI responsibilities separated
+3. keep parsing, service logic, and CLI formatting separated
 4. add tests for both happy path and malformed inputs
-5. add sequence tests for stateful behavior when changing CRUD or import flows
+5. add long-sequence tests when changing CRUD flows
 
 ## Testing Standard
 
@@ -159,22 +185,21 @@ This repo values aggressive test coverage.
 New changes should usually add or update tests in one or more of these categories:
 
 - parser validation tests
-- repository persistence tests
 - service-layer behavior tests
+- check/reporting tests
 - long-sequence state transition tests
 - CLI integration tests
 
 Particularly important:
 
 - malformed frontmatter
-- unsupported fields
-- non-UTF-8 files
-- ambiguous ID prefixes
-- import success/failure mixtures
-- update/delete/index consistency
-- repeated add/search/update/delete sequences
+- invalid UTF-8 files
+- invalid category paths
+- duplicate IDs
+- update/move consistency
+- repeated add/update/remove/search sequences
 
-Current baseline command:
+Baseline command:
 
 ```bash
 cargo test
@@ -204,14 +229,14 @@ Prefer these defaults unless a task clearly requires otherwise:
 - stay simple
 - keep memories small
 - keep retrieval lightweight
-- keep CLI text stable
+- keep path output stable
 
 ## Current Gaps
 
 These are known and acceptable for now:
 
-- `TfIwfRetriever` exists only as a placeholder
-- there is no dedicated fuzz harness yet
-- Chinese tokenization is not yet implemented beyond SQLite unicode tokenization
+- body search is a simple file scan, not a persistent index
+- `check` reports errors but does not autofix them
+- `date` is maintained by the caller or agent, not auto-rewritten on manual edits
 
 If you work on any of these, preserve current behavior and extend tests before broadening scope.

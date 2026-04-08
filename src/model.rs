@@ -1,127 +1,155 @@
+use std::fmt;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedDocument {
-    pub title: Option<String>,
+pub struct Frontmatter {
+    pub title: String,
+    pub date: String,
     pub summary: Option<String>,
-    pub source: Option<String>,
-    pub tags: Vec<String>,
-    pub date: Option<String>,
-    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Memory {
-    pub id: String,
-    pub title: String,
-    pub content: String,
-    pub summary: String,
-    pub source: String,
-    pub tags: Vec<String>,
-    pub created_at: String,
-    pub updated_at: String,
+pub struct ParsedMemoryFile {
+    pub frontmatter: Frontmatter,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemorySummary {
-    pub id: String,
+pub struct MemoryEntry {
     pub title: String,
+    pub id: String,
+    pub path: PathBuf,
     pub summary: String,
-    pub source: String,
-    pub tags: Vec<String>,
-    pub updated_at: String,
+    pub date: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
-    pub memory: MemorySummary,
-    pub score: f64,
-    pub snippet: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchMatch {
-    pub memory: MemorySummary,
-    pub score: f64,
+    pub entry: MemoryEntry,
+    pub score: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddRequest {
-    pub title: Option<String>,
+    pub filepath: PathBuf,
+    pub title: String,
     pub summary: Option<String>,
-    pub content_path: PathBuf,
-    pub tags: Vec<String>,
+    pub date: Option<String>,
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpdateRequest {
     pub title: Option<String>,
     pub summary: Option<String>,
-    pub content_path: Option<PathBuf>,
-    pub tags: Option<Vec<String>>,
+    pub clear_summary: bool,
+    pub date: Option<String>,
+    pub category: Option<String>,
+    pub clear_category: bool,
+    pub filepath: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SortBy {
+    Date,
+    Title,
+    Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListOptions {
-    pub tags: Vec<String>,
     pub limit: usize,
-    pub offset: usize,
+    pub category: Option<String>,
+    pub sort_by: SortBy,
 }
 
 impl Default for ListOptions {
     fn default() -> Self {
         Self {
-            tags: Vec::new(),
             limit: 20,
-            offset: 0,
+            category: None,
+            sort_by: SortBy::Date,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchOptions {
-    pub tags: Vec<String>,
+    pub keywords: Vec<String>,
     pub limit: usize,
+    pub category: Option<String>,
 }
 
-impl Default for SearchOptions {
-    fn default() -> Self {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckIssue {
+    pub path: String,
+    pub field: String,
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+}
+
+impl CheckIssue {
+    pub fn new(
+        path: impl Into<String>,
+        field: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
-            tags: Vec::new(),
-            limit: 20,
+            path: path.into(),
+            field: field.into(),
+            message: message.into(),
+            line: None,
+            column: None,
         }
+    }
+
+    pub fn with_location(mut self, line: Option<usize>, column: Option<usize>) -> Self {
+        self.line = line;
+        self.column = column;
+        self
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportRequest {
-    pub dir: PathBuf,
-    pub pattern: String,
-    pub tags: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportFailure {
-    pub path: PathBuf,
-    pub error: String,
+impl fmt::Display for CheckIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ERROR path={} field={}{} message={}",
+            self.path,
+            self.field,
+            format_location(self.line, self.column),
+            self.message
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ImportReport {
-    pub imported: Vec<String>,
-    pub failed: Vec<ImportFailure>,
+pub struct CheckReport {
+    pub checked_files: usize,
+    pub issues: Vec<CheckIssue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TagCount {
-    pub tag: String,
-    pub count: usize,
+pub struct IssueList(pub Vec<CheckIssue>);
+
+impl fmt::Display for IssueList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, issue) in self.0.iter().enumerate() {
+            if index > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{issue}")?;
+        }
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stats {
-    pub memory_count: usize,
-    pub tag_count: usize,
-    pub docs_dir: PathBuf,
-    pub top_tags: Vec<TagCount>,
+fn format_location(line: Option<usize>, column: Option<usize>) -> String {
+    match (line, column) {
+        (Some(line), Some(column)) => format!(" line={line} column={column}"),
+        (Some(line), None) => format!(" line={line}"),
+        (None, Some(column)) => format!(" column={column}"),
+        (None, None) => String::new(),
+    }
 }

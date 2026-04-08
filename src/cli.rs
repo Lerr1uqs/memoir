@@ -1,15 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use pathdiff::diff_paths;
 
 use crate::error::{MemoirError, Result};
-use crate::model::{AddRequest, ImportRequest, ListOptions, SearchOptions, UpdateRequest};
-use crate::service::{MemoirService, default_root};
+use crate::model::{
+    AddRequest, IssueList, ListOptions, MemoryEntry, SearchHit, SearchOptions, SortBy,
+    UpdateRequest,
+};
+use crate::service::MemoirService;
 
 #[derive(Debug, Parser)]
 #[command(name = "memoir", version, about = "Local markdown memory manager")]
 struct Cli {
-    #[arg(long, global = true, env = "MEMOIR_ROOT")]
+    #[arg(long, global = true)]
     root: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -19,14 +23,11 @@ struct Cli {
 enum Command {
     Init(InitArgs),
     Add(AddArgs),
-    Search(SearchArgs),
+    Remove(RemoveArgs),
     List(ListArgs),
-    Show(ShowArgs),
     Update(UpdateArgs),
-    Delete(DeleteArgs),
-    Import(ImportArgs),
-    Tags,
-    Stats,
+    Search(SearchArgs),
+    Check,
 }
 
 #[derive(Debug, Args)]
@@ -37,66 +38,68 @@ struct InitArgs {
 #[derive(Debug, Args)]
 struct AddArgs {
     #[arg(long)]
-    title: Option<String>,
+    filepath: PathBuf,
+    #[arg(long)]
+    title: String,
     #[arg(long)]
     summary: Option<String>,
     #[arg(long)]
-    content: PathBuf,
-    #[arg(long = "tags")]
-    tags: Vec<String>,
+    date: Option<String>,
+    #[arg(long)]
+    category: Option<String>,
 }
 
 #[derive(Debug, Args)]
-struct SearchArgs {
-    query: String,
-    #[arg(long = "tags")]
-    tags: Vec<String>,
-    #[arg(long, default_value_t = 20)]
-    limit: usize,
+struct RemoveArgs {
+    #[arg(long)]
+    id: String,
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+enum SortByArg {
+    Date,
+    Title,
+    Path,
 }
 
 #[derive(Debug, Args)]
 struct ListArgs {
-    #[arg(long = "tags")]
-    tags: Vec<String>,
     #[arg(long, default_value_t = 20)]
     limit: usize,
-    #[arg(long, default_value_t = 0)]
-    offset: usize,
-}
-
-#[derive(Debug, Args)]
-struct ShowArgs {
-    id: String,
+    #[arg(long)]
+    category: Option<String>,
+    #[arg(long, value_enum, default_value_t = SortByArg::Date)]
+    sort_by: SortByArg,
 }
 
 #[derive(Debug, Args)]
 struct UpdateArgs {
+    #[arg(long)]
     id: String,
     #[arg(long)]
     title: Option<String>,
     #[arg(long)]
     summary: Option<String>,
     #[arg(long)]
-    content: Option<PathBuf>,
-    #[arg(long = "tags")]
-    tags: Vec<String>,
+    clear_summary: bool,
     #[arg(long)]
-    clear_tags: bool,
+    date: Option<String>,
+    #[arg(long)]
+    category: Option<String>,
+    #[arg(long)]
+    clear_category: bool,
+    #[arg(long)]
+    filepath: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
-struct DeleteArgs {
-    id: String,
-}
-
-#[derive(Debug, Args)]
-struct ImportArgs {
-    dir: PathBuf,
-    #[arg(long, default_value = "**/*.md")]
-    pattern: String,
-    #[arg(long = "tags")]
-    tags: Vec<String>,
+struct SearchArgs {
+    #[arg(long, num_args = 1..)]
+    keywords: Vec<String>,
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+    #[arg(long)]
+    category: Option<String>,
 }
 
 pub fn run() -> Result<()> {
@@ -104,180 +107,161 @@ pub fn run() -> Result<()> {
     match cli.command {
         Command::Init(args) => run_init(cli.root, args),
         Command::Add(args) => run_add(cli.root, args),
-        Command::Search(args) => run_search(cli.root, args),
+        Command::Remove(args) => run_remove(cli.root, args),
         Command::List(args) => run_list(cli.root, args),
-        Command::Show(args) => run_show(cli.root, args),
         Command::Update(args) => run_update(cli.root, args),
-        Command::Delete(args) => run_delete(cli.root, args),
-        Command::Import(args) => run_import(cli.root, args),
-        Command::Tags => run_tags(cli.root),
-        Command::Stats => run_stats(cli.root),
+        Command::Search(args) => run_search(cli.root, args),
+        Command::Check => run_check(cli.root),
     }
 }
 
 fn run_init(root: Option<PathBuf>, args: InitArgs) -> Result<()> {
-    let root = args.path.or(root).map(Ok).unwrap_or_else(default_root)?;
-    let service = MemoirService::open(&root)?;
-    println!("initialized memoir at {}", service.root().display());
-    println!("docs: {}", service.docs_dir().display());
+    let root = resolve_init_root(root, args.path)?;
+    let service = MemoirService::init(&root)?;
+    println!("initialized {}", display_path(service.root())?);
     Ok(())
 }
 
 fn run_add(root: Option<PathBuf>, args: AddArgs) -> Result<()> {
-    let mut service = open_service(root)?;
-    let memory = service.add(AddRequest {
+    let service = open_service(root)?;
+    let entry = service.add(AddRequest {
+        filepath: args.filepath,
         title: args.title,
         summary: args.summary,
-        content_path: args.content,
-        tags: args.tags,
+        date: args.date,
+        category: args.category,
     })?;
-    println!("added {}", &memory.id[..8]);
-    println!("{}", memory.title);
+    print_action_entry("已添加", &entry);
     Ok(())
 }
 
-fn run_search(root: Option<PathBuf>, args: SearchArgs) -> Result<()> {
+fn run_remove(root: Option<PathBuf>, args: RemoveArgs) -> Result<()> {
     let service = open_service(root)?;
-    let hits = service.search(
-        &args.query,
-        SearchOptions {
-            tags: args.tags,
-            limit: args.limit,
-        },
-    )?;
-    for (index, hit) in hits.iter().enumerate() {
-        println!(
-            "[{}] {} (score: {:.2})",
-            index + 1,
-            hit.memory.title,
-            hit.score
-        );
-        println!("    ID: {}", &hit.memory.id[..8]);
-        println!(
-            "    标签: {}",
-            join_or_dash(
-                &hit.memory
-                    .tags
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-            )
-        );
-        println!("    来源: {}", hit.memory.source);
-        println!("    摘要: {}", hit.snippet);
-        println!("    时间: {}", hit.memory.updated_at);
-        println!();
-    }
+    let entry = service.remove(&args.id)?;
+    print_action_entry("已删除", &entry);
     Ok(())
 }
 
 fn run_list(root: Option<PathBuf>, args: ListArgs) -> Result<()> {
     let service = open_service(root)?;
-    let memories = service.list(ListOptions {
-        tags: args.tags,
+    let entries = service.list(ListOptions {
         limit: args.limit,
-        offset: args.offset,
+        category: args.category,
+        sort_by: match args.sort_by {
+            SortByArg::Date => SortBy::Date,
+            SortByArg::Title => SortBy::Title,
+            SortByArg::Path => SortBy::Path,
+        },
     })?;
-    for (index, memory) in memories.iter().enumerate() {
-        println!("[{}] {}", index + 1, memory.title);
-        println!("    ID: {}", &memory.id[..8]);
-        println!(
-            "    标签: {}",
-            join_or_dash(&memory.tags.iter().map(String::as_str).collect::<Vec<_>>())
-        );
-        println!("    来源: {}", memory.source);
-        println!("    摘要: {}", memory.summary);
-        println!("    时间: {}", memory.updated_at);
-        println!();
+    for (index, entry) in entries.iter().enumerate() {
+        print_ranked_entry(index + 1, entry, None);
     }
-    Ok(())
-}
-
-fn run_show(root: Option<PathBuf>, args: ShowArgs) -> Result<()> {
-    let service = open_service(root)?;
-    let memory = service.show(&args.id)?;
-    println!("{}", service.render_markdown(&memory)?);
     Ok(())
 }
 
 fn run_update(root: Option<PathBuf>, args: UpdateArgs) -> Result<()> {
-    if args.clear_tags && !args.tags.is_empty() {
-        return Err(MemoirError::EmptyUpdate);
-    }
-
-    let mut service = open_service(root)?;
-    let tags = if args.clear_tags {
-        Some(Vec::new())
-    } else if !args.tags.is_empty() {
-        Some(args.tags)
-    } else {
-        None
-    };
-    let memory = service.update(
+    let service = open_service(root)?;
+    let entry = service.update(
         &args.id,
         UpdateRequest {
             title: args.title,
             summary: args.summary,
-            content_path: args.content,
-            tags,
+            clear_summary: args.clear_summary,
+            date: args.date,
+            category: args.category,
+            clear_category: args.clear_category,
+            filepath: args.filepath,
         },
     )?;
-    println!("updated {}", &memory.id[..8]);
-    println!("{}", memory.title);
+    print_action_entry("已更新", &entry);
     Ok(())
 }
 
-fn run_delete(root: Option<PathBuf>, args: DeleteArgs) -> Result<()> {
-    let mut service = open_service(root)?;
-    let memory = service.delete(&args.id)?;
-    println!("deleted {}", &memory.id[..8]);
-    Ok(())
-}
-
-fn run_import(root: Option<PathBuf>, args: ImportArgs) -> Result<()> {
-    let mut service = open_service(root)?;
-    let report = service.import(ImportRequest {
-        dir: args.dir,
-        pattern: args.pattern,
-        tags: args.tags,
+fn run_search(root: Option<PathBuf>, args: SearchArgs) -> Result<()> {
+    let service = open_service(root)?;
+    let entries = service.search(SearchOptions {
+        keywords: args.keywords,
+        limit: args.limit,
+        category: args.category,
     })?;
-    println!("imported: {}", report.imported.len());
-    println!("failed: {}", report.failed.len());
-    for failure in report.failed {
-        eprintln!("{}: {}", failure.path.display(), failure.error);
+    for (index, hit) in entries.iter().enumerate() {
+        print_search_hit(index + 1, hit);
     }
     Ok(())
 }
 
-fn run_tags(root: Option<PathBuf>) -> Result<()> {
+fn run_check(root: Option<PathBuf>) -> Result<()> {
     let service = open_service(root)?;
-    for tag in service.tag_counts()? {
-        println!("{}\t{}", tag.tag, tag.count);
+    let report = service.check()?;
+    if report.issues.is_empty() {
+        println!("ok: {} files checked", report.checked_files);
+        Ok(())
+    } else {
+        Err(MemoirError::ValidationFailed(IssueList(report.issues)))
     }
-    Ok(())
-}
-
-fn run_stats(root: Option<PathBuf>) -> Result<()> {
-    let service = open_service(root)?;
-    let stats = service.stats()?;
-    println!("memories: {}", stats.memory_count);
-    println!("tags: {}", stats.tag_count);
-    println!("docs: {}", stats.docs_dir.display());
-    for tag in stats.top_tags {
-        println!("{}\t{}", tag.tag, tag.count);
-    }
-    Ok(())
 }
 
 fn open_service(root: Option<PathBuf>) -> Result<MemoirService> {
-    let root = root.map(Ok).unwrap_or_else(default_root)?;
+    let root = resolve_root(root)?;
     MemoirService::open(root)
 }
 
-fn join_or_dash(values: &[&str]) -> String {
-    if values.is_empty() {
-        "-".to_string()
-    } else {
-        values.join(", ")
+fn resolve_root(root: Option<PathBuf>) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(|err| MemoirError::io(".", err))?;
+    Ok(match root {
+        Some(root) if root.is_absolute() => root,
+        Some(root) => cwd.join(root),
+        None => cwd.join(".memoir"),
+    })
+}
+
+fn resolve_init_root(root: Option<PathBuf>, path: Option<PathBuf>) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(|err| MemoirError::io(".", err))?;
+    if let Some(root) = root {
+        return Ok(if root.is_absolute() { root } else { cwd.join(root) });
     }
+
+    let base = match path {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => cwd.join(path),
+        None => cwd.clone(),
+    };
+
+    Ok(if base.file_name().and_then(|name| name.to_str()) == Some(".memoir") {
+        base
+    } else {
+        base.join(".memoir")
+    })
+}
+
+fn print_ranked_entry(index: usize, entry: &MemoryEntry, score: Option<usize>) {
+    match score {
+        Some(score) => println!("[{index}] {} (score: {score})", entry.title),
+        None => println!("[{index}] {}", entry.title),
+    }
+    println!("    ID: {}", entry.id);
+    println!("    路径: {}", entry.path.display());
+    println!("    摘要: {}", entry.summary);
+    println!("    时间: {}", entry.date);
+    println!();
+}
+
+fn print_search_hit(index: usize, hit: &SearchHit) {
+    print_ranked_entry(index, &hit.entry, Some(hit.score));
+}
+
+fn print_action_entry(action: &str, entry: &MemoryEntry) {
+    println!("{action}: {}", entry.title);
+    println!("    ID: {}", entry.id);
+    println!("    路径: {}", entry.path.display());
+    println!("    摘要: {}", entry.summary);
+    println!("    时间: {}", entry.date);
+}
+
+fn display_path(path: &Path) -> Result<String> {
+    let cwd = std::env::current_dir().map_err(|err| MemoirError::io(".", err))?;
+    Ok(diff_paths(path, cwd)
+        .unwrap_or_else(|| path.to_path_buf())
+        .display()
+        .to_string())
 }

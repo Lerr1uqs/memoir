@@ -1,1325 +1,1072 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
+use chrono::Local;
+use pathdiff::diff_paths;
 use uuid::Uuid;
+use walkdir::WalkDir;
 
 use crate::error::{MemoirError, Result};
 use crate::frontmatter::{
-    current_timestamp, derive_title, generate_summary, normalize_tags, parse_markdown_file,
+    generate_summary, parse_memory_text, read_utf8_file, render_memory_file, validate_date,
 };
 use crate::model::{
-    AddRequest, ImportFailure, ImportReport, ImportRequest, ListOptions, Memory, MemorySummary,
-    SearchHit, SearchOptions, Stats, TagCount, UpdateRequest,
+    AddRequest, CheckIssue, CheckReport, Frontmatter, IssueList, ListOptions, MemoryEntry,
+    SearchHit, SearchOptions, SortBy, UpdateRequest,
 };
-use crate::retriever::{RetrieveStrategy, Retriever, SearchQuery};
-use crate::storage::Repository;
+
+const SHORT_ID_LEN: usize = 8;
 
 #[derive(Debug)]
 pub struct MemoirService {
     root: PathBuf,
-    docs_dir: PathBuf,
-    repo: Repository,
-    retriever: Box<dyn Retriever>,
+    cwd: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredMemory {
+    id: String,
+    title: String,
+    date: String,
+    summary: Option<String>,
+    body: String,
+    category: Option<String>,
+    absolute_path: PathBuf,
+    display_path: PathBuf,
+}
+
+impl StoredMemory {
+    fn to_entry(&self) -> MemoryEntry {
+        MemoryEntry {
+            title: self.title.clone(),
+            id: self.id.clone(),
+            path: self.display_path.clone(),
+            summary: display_summary(self.summary.as_deref(), &self.body),
+            date: self.date.clone(),
+        }
+    }
 }
 
 impl MemoirService {
+    pub fn init(root: impl AsRef<Path>) -> Result<Self> {
+        let service = Self::from_root(root)?;
+        fs::create_dir_all(&service.root).map_err(|err| MemoirError::io(&service.root, err))?;
+        Ok(service)
+    }
+
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_strategy(root, RetrieveStrategy::SqliteFts)
-    }
-
-    pub fn open_with_strategy(root: impl AsRef<Path>, strategy: RetrieveStrategy) -> Result<Self> {
-        Self::open_with_retriever(root, strategy.build())
-    }
-
-    pub fn open_with_retriever(
-        root: impl AsRef<Path>,
-        retriever: Box<dyn Retriever>,
-    ) -> Result<Self> {
-        let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root).map_err(|err| MemoirError::io(&root, err))?;
-        let docs_dir = root.join("docs");
-        fs::create_dir_all(&docs_dir).map_err(|err| MemoirError::io(&docs_dir, err))?;
-        let db_path = root.join("memoir.db");
-        let repo = Repository::open(&db_path)?;
-        Ok(Self {
-            root,
-            docs_dir,
-            repo,
-            retriever,
-        })
+        let service = Self::from_root(root)?;
+        if !service.root.exists() {
+            return Err(MemoirError::RootNotFound {
+                root: service.root.clone(),
+            });
+        }
+        if !service.root.is_dir() {
+            return Err(MemoirError::RootNotDirectory {
+                root: service.root.clone(),
+            });
+        }
+        Ok(service)
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    pub fn docs_dir(&self) -> &Path {
-        &self.docs_dir
-    }
-
-    pub fn add(&mut self, request: AddRequest) -> Result<Memory> {
-        let parsed = parse_markdown_file(&request.content_path)?;
-        let title = sanitize_non_empty(request.title)
-            .or(parsed.title)
-            .unwrap_or(derive_title(&parsed.content, Some(&request.content_path))?);
-        let summary = sanitize_non_empty(request.summary)
-            .or(parsed.summary)
-            .unwrap_or_else(|| generate_summary(&parsed.content));
-        let tags = normalize_tags(request.tags.into_iter().chain(parsed.tags));
-        let source = parsed
-            .source
-            .unwrap_or_else(|| canonical_path_string(&request.content_path));
-        let timestamp = parsed.date.unwrap_or_else(current_timestamp);
-        let memory = Memory {
-            id: self.generate_unique_id()?,
-            title,
-            content: parsed.content,
-            summary,
-            source,
-            tags,
-            created_at: timestamp.clone(),
-            updated_at: timestamp,
+    pub fn add(&self, request: AddRequest) -> Result<MemoryEntry> {
+        let title = normalize_title(&request.title)?;
+        let date = match request.date {
+            Some(date) => validate_date(&date)?,
+            None => current_timestamp(),
         };
-        self.repo.insert_memory(&memory)?;
-        self.write_memory_document(&memory)?;
-        Ok(memory)
+        let category = normalize_category(request.category)?;
+        let body = read_utf8_file(&request.filepath)?;
+        let id = self.generate_id()?;
+        let target_path = self.target_path(&id, category.as_deref());
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| MemoirError::io(parent, err))?;
+        }
+
+        let frontmatter = Frontmatter {
+            title: title.clone(),
+            date: date.clone(),
+            summary: request.summary.map(|value| value.trim().to_string()),
+        };
+        let rendered = render_memory_file(&frontmatter, &body);
+        fs::write(&target_path, rendered).map_err(|err| MemoirError::io(&target_path, err))?;
+
+        Ok(StoredMemory {
+            id,
+            title,
+            date,
+            summary: frontmatter.summary,
+            body,
+            category,
+            absolute_path: target_path.clone(),
+            display_path: self.display_path(&target_path),
+        }
+        .to_entry())
     }
 
-    pub fn show(&self, prefix: &str) -> Result<Memory> {
-        self.repo.get_memory_by_prefix(prefix)
+    pub fn remove(&self, id: &str) -> Result<MemoryEntry> {
+        let path = self.resolve_unique_path_by_id(id)?;
+        let memory = self.load_target(&path)?;
+        fs::remove_file(&path).map_err(|err| MemoirError::io(&path, err))?;
+        Ok(memory.to_entry())
     }
 
-    pub fn list(&self, options: ListOptions) -> Result<Vec<MemorySummary>> {
-        let tags = normalize_tags(options.tags);
-        self.repo
-            .list_memories(&tags, options.limit, options.offset)
+    pub fn list(&self, options: ListOptions) -> Result<Vec<MemoryEntry>> {
+        let category = normalize_category(options.category)?;
+        let mut documents = self.scan_documents_strict()?;
+        documents.retain(|document| category_matches(document.category.as_deref(), category.as_deref()));
+        sort_documents(&mut documents, options.sort_by);
+        if documents.len() > options.limit {
+            documents.truncate(options.limit);
+        }
+        Ok(documents.into_iter().map(|document| document.to_entry()).collect())
     }
 
-    pub fn search(&self, query: &str, options: SearchOptions) -> Result<Vec<SearchHit>> {
-        let query = SearchQuery::parse(query)?;
-        let tags = normalize_tags(options.tags);
-        let hits = self
-            .retriever
-            .search(&self.repo, &query, &tags, options.limit)?;
-        Ok(hits
+    pub fn update(&self, id: &str, request: UpdateRequest) -> Result<MemoryEntry> {
+        if request.clear_summary && request.summary.is_some() {
+            return Err(MemoirError::ConflictingOptions {
+                first: "--summary",
+                second: "--clear-summary",
+            });
+        }
+        if request.clear_category && request.category.is_some() {
+            return Err(MemoirError::ConflictingOptions {
+                first: "--category",
+                second: "--clear-category",
+            });
+        }
+
+        let path = self.resolve_unique_path_by_id(id)?;
+        let memory = self.load_target(&path)?;
+
+        let title = match request.title {
+            Some(title) => normalize_title(&title)?,
+            None => memory.title.clone(),
+        };
+
+        let summary = if request.clear_summary {
+            None
+        } else if let Some(summary) = request.summary {
+            Some(summary.trim().to_string())
+        } else {
+            memory.summary.clone()
+        };
+
+        let date = match request.date {
+            Some(date) => validate_date(&date)?,
+            None => memory.date.clone(),
+        };
+
+        let category = if request.clear_category {
+            None
+        } else if let Some(category) = request.category {
+            normalize_category(Some(category))?
+        } else {
+            memory.category.clone()
+        };
+
+        let body = if let Some(filepath) = request.filepath {
+            read_utf8_file(&filepath)?
+        } else {
+            memory.body.clone()
+        };
+
+        if title == memory.title
+            && summary == memory.summary
+            && date == memory.date
+            && category == memory.category
+            && body == memory.body
+        {
+            return Err(MemoirError::EmptyUpdate);
+        }
+
+        let target_path = self.target_path(&memory.id, category.as_deref());
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| MemoirError::io(parent, err))?;
+        }
+
+        let rendered = render_memory_file(
+            &Frontmatter {
+                title: title.clone(),
+                date: date.clone(),
+                summary: summary.clone(),
+            },
+            &body,
+        );
+        fs::write(&target_path, rendered).map_err(|err| MemoirError::io(&target_path, err))?;
+        if target_path != memory.absolute_path {
+            fs::remove_file(&memory.absolute_path)
+                .map_err(|err| MemoirError::io(&memory.absolute_path, err))?;
+        }
+
+        Ok(StoredMemory {
+            id: memory.id,
+            title,
+            date,
+            summary,
+            body,
+            category,
+            absolute_path: target_path.clone(),
+            display_path: self.display_path(&target_path),
+        }
+        .to_entry())
+    }
+
+    pub fn search(&self, options: SearchOptions) -> Result<Vec<SearchHit>> {
+        let category = normalize_category(options.category)?;
+        let keywords = normalize_keywords(options.keywords)?;
+        let documents = self.scan_documents_strict()?;
+        let mut matches = documents
             .into_iter()
-            .map(|matched| SearchHit {
-                snippet: highlight_terms(&matched.memory.summary, query.terms()),
-                memory: matched.memory,
-                score: matched.score,
+            .filter(|document| category_matches(document.category.as_deref(), category.as_deref()))
+            .filter_map(|document| {
+                let score = score_body(&document.body, &keywords);
+                if score == 0 {
+                    None
+                } else {
+                    Some((document, score))
+                }
+            })
+            .collect::<Vec<_>>();
+
+        matches.sort_by(|(left, left_score), (right, right_score)| {
+            right_score
+                .cmp(left_score)
+                .then_with(|| left.display_path.cmp(&right.display_path))
+        });
+        if matches.len() > options.limit {
+            matches.truncate(options.limit);
+        }
+
+        Ok(matches
+            .into_iter()
+            .map(|(document, score)| SearchHit {
+                entry: document.to_entry(),
+                score,
             })
             .collect())
     }
 
-    pub fn update(&mut self, prefix: &str, request: UpdateRequest) -> Result<Memory> {
-        let mut memory = self.repo.get_memory_by_prefix(prefix)?;
-        let parsed = if let Some(path) = request.content_path.as_ref() {
-            Some(parse_markdown_file(path)?)
-        } else {
-            None
-        };
+    pub fn check(&self) -> Result<CheckReport> {
+        let (documents, mut issues, checked_files) = self.scan_documents_collect_issues()?;
+        let _ = documents;
+        issues.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| left.field.cmp(&right.field))
+                .then_with(|| left.message.cmp(&right.message))
+        });
+        Ok(CheckReport {
+            checked_files,
+            issues,
+        })
+    }
 
-        let mut changed = false;
+    fn from_root(root: impl AsRef<Path>) -> Result<Self> {
+        let cwd = std::env::current_dir().map_err(|err| MemoirError::io(".", err))?;
+        Ok(Self::from_root_with_cwd(root.as_ref(), &cwd))
+    }
 
-        if let Some(title) = sanitize_non_empty(request.title) {
-            memory.title = title;
-            changed = true;
-        } else if let Some(document) = parsed.as_ref().and_then(|document| document.title.clone()) {
-            memory.title = document;
-            changed = true;
+    fn from_root_with_cwd(root: &Path, cwd: &Path) -> Self {
+        let root = absolutize(cwd, root);
+        Self {
+            root,
+            cwd: cwd.to_path_buf(),
         }
+    }
 
-        let content_changed = if let Some(document) = parsed.as_ref() {
-            if memory.content != document.content {
-                memory.content = document.content.clone();
-                changed = true;
-            }
-            true
-        } else {
-            false
-        };
-
-        if let Some(summary) = sanitize_non_empty(request.summary) {
-            memory.summary = summary;
-            changed = true;
-        } else if let Some(document) = parsed
-            .as_ref()
-            .and_then(|document| document.summary.clone())
-        {
-            memory.summary = document;
-            changed = true;
-        } else if content_changed {
-            let generated = generate_summary(&memory.content);
-            if memory.summary != generated {
-                memory.summary = generated;
-                changed = true;
+    fn generate_id(&self) -> Result<String> {
+        let mut seen = BTreeSet::new();
+        for path in self.memory_paths()? {
+            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                seen.insert(stem.to_string());
             }
         }
+        for _ in 0..8 {
+            let candidate = short_id();
+            if !seen.contains(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        Ok(short_id())
+    }
 
-        if let Some(tags) = request.tags {
-            let parsed_tags = parsed
-                .as_ref()
-                .map(|document| document.tags.clone())
-                .unwrap_or_default();
-            memory.tags = normalize_tags(tags.into_iter().chain(parsed_tags));
-            changed = true;
-        } else if let Some(document) = parsed.as_ref() {
-            if !document.tags.is_empty() {
-                let tags = normalize_tags(document.tags.clone());
-                if memory.tags != tags {
-                    memory.tags = tags;
-                    changed = true;
+    fn scan_documents_strict(&self) -> Result<Vec<StoredMemory>> {
+        let (documents, issues, _checked_files) = self.scan_documents_collect_issues()?;
+        if issues.is_empty() {
+            Ok(documents)
+        } else {
+            Err(MemoirError::ValidationFailed(IssueList(issues)))
+        }
+    }
+
+    fn scan_documents_collect_issues(&self) -> Result<(Vec<StoredMemory>, Vec<CheckIssue>, usize)> {
+        let paths = self.memory_paths()?;
+        let mut documents = Vec::new();
+        let mut issues = Vec::new();
+        let mut seen_ids = BTreeMap::<String, String>::new();
+
+        for path in &paths {
+            let display_path = self.display_path(path);
+            let display_path_string = path_to_string(&display_path);
+
+            let mut maybe_id = None;
+            match self.id_from_path(path, &display_path_string) {
+                Ok(id) => {
+                    if let Some(first_seen) = seen_ids.insert(id.clone(), display_path_string.clone())
+                    {
+                        issues.push(CheckIssue::new(
+                            display_path_string.clone(),
+                            "id",
+                            format!("duplicate id: {id}; first seen at {first_seen}"),
+                        ));
+                    }
+                    maybe_id = Some(id);
+                }
+                Err(issue) => issues.push(issue),
+            }
+
+            let category = match self.category_from_path(path, &display_path_string) {
+                Ok(category) => category,
+                Err(issue) => {
+                    issues.push(issue);
+                    continue;
+                }
+            };
+
+            let raw = match read_utf8_file(path) {
+                Ok(raw) => raw,
+                Err(MemoirError::InvalidUtf8 { .. }) => {
+                    issues.push(CheckIssue::new(
+                        display_path_string.clone(),
+                        "encoding",
+                        "file is not valid UTF-8",
+                    ));
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let parsed = match parse_memory_text(&raw, &display_path_string) {
+                Ok(parsed) => parsed,
+                Err(issue) => {
+                    issues.push(issue);
+                    continue;
+                }
+            };
+
+            if let Some(id) = maybe_id {
+                documents.push(StoredMemory {
+                    id,
+                    title: parsed.frontmatter.title,
+                    date: parsed.frontmatter.date,
+                    summary: parsed.frontmatter.summary,
+                    body: parsed.body,
+                    category,
+                    absolute_path: path.clone(),
+                    display_path,
+                });
+            }
+        }
+
+        Ok((documents, issues, paths.len()))
+    }
+
+    fn resolve_unique_path_by_id(&self, id: &str) -> Result<PathBuf> {
+        validate_id(id)?;
+        let matches = self
+            .memory_paths()?
+            .into_iter()
+            .filter(|path| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| stem == id)
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>();
+
+        match matches.as_slice() {
+            [] => Err(MemoirError::MemoryNotFound {
+                id: id.to_string(),
+            }),
+            [path] => Ok(path.clone()),
+            many => {
+                let issues = many
+                    .iter()
+                    .skip(1)
+                    .map(|path| {
+                        CheckIssue::new(
+                            path_to_string(self.display_path(path)),
+                            "id",
+                            format!(
+                                "duplicate id: {id}; first seen at {}",
+                                path_to_string(self.display_path(&many[0]))
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Err(MemoirError::ValidationFailed(IssueList(issues)))
+            }
+        }
+    }
+
+    fn load_target(&self, path: &Path) -> Result<StoredMemory> {
+        let display_path = self.display_path(path);
+        let display_path_string = path_to_string(&display_path);
+        let id = self.id_from_path(path, &display_path_string).map_err(single_issue)?;
+        let category = self
+            .category_from_path(path, &display_path_string)
+            .map_err(single_issue)?;
+        let raw = read_utf8_file(path)?;
+        let parsed = parse_memory_text(&raw, &display_path_string).map_err(single_issue)?;
+
+        Ok(StoredMemory {
+            id,
+            title: parsed.frontmatter.title,
+            date: parsed.frontmatter.date,
+            summary: parsed.frontmatter.summary,
+            body: parsed.body,
+            category,
+            absolute_path: path.to_path_buf(),
+            display_path,
+        })
+    }
+
+    fn memory_paths(&self) -> Result<Vec<PathBuf>> {
+        if !self.root.exists() {
+            return Err(MemoirError::RootNotFound {
+                root: self.root.clone(),
+            });
+        }
+        if !self.root.is_dir() {
+            return Err(MemoirError::RootNotDirectory {
+                root: self.root.clone(),
+            });
+        }
+
+        let mut paths = Vec::new();
+        for entry in WalkDir::new(&self.root) {
+            let entry = entry.map_err(|err| MemoirError::io(&self.root, io_error(err)))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            paths.push(entry.path().to_path_buf());
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn id_from_path(&self, path: &Path, display_path: &str) -> std::result::Result<String, CheckIssue> {
+        let stem = path.file_stem().and_then(|stem| stem.to_str()).ok_or_else(|| {
+            CheckIssue::new(display_path, "id", "file stem is not valid UTF-8")
+        })?;
+        validate_id(stem).map_err(|_| {
+            CheckIssue::new(display_path, "id", "file stem is not a valid UUID")
+        })?;
+        Ok(stem.to_string())
+    }
+
+    fn category_from_path(
+        &self,
+        path: &Path,
+        display_path: &str,
+    ) -> std::result::Result<Option<String>, CheckIssue> {
+        let relative = path.strip_prefix(&self.root).map_err(|_| {
+            CheckIssue::new(display_path, "path", "file is outside the memoir root")
+        })?;
+        let Some(parent) = relative.parent() else {
+            return Ok(None);
+        };
+        if parent.as_os_str().is_empty() {
+            return Ok(None);
+        }
+
+        let mut segments = Vec::new();
+        for component in parent.components() {
+            match component {
+                Component::Normal(segment) => {
+                    let segment = segment.to_string_lossy();
+                    validate_category_segment(&segment).map_err(|_| {
+                        CheckIssue::new(
+                            display_path,
+                            "category",
+                            format!("invalid category segment: {segment}"),
+                        )
+                    })?;
+                    segments.push(segment.into_owned());
+                }
+                _ => {
+                    return Err(CheckIssue::new(
+                        display_path,
+                        "category",
+                        "category path must only contain normal path segments",
+                    ));
                 }
             }
         }
 
-        if let Some(document) = parsed.as_ref() {
-            let source = document.source.clone().unwrap_or_else(|| {
-                canonical_path_string(
-                    request
-                        .content_path
-                        .as_ref()
-                        .expect("content path exists when parsed"),
-                )
-            });
-            if memory.source != source {
-                memory.source = source;
-                changed = true;
-            }
-            let updated_at = document.date.clone().unwrap_or_else(current_timestamp);
-            if memory.updated_at != updated_at {
-                memory.updated_at = updated_at;
-                changed = true;
-            }
-        } else if changed {
-            memory.updated_at = current_timestamp();
-        }
-
-        if !changed {
-            return Err(MemoirError::EmptyUpdate);
-        }
-
-        self.repo.update_memory(&memory)?;
-        self.write_memory_document(&memory)?;
-        Ok(memory)
-    }
-
-    pub fn delete(&mut self, prefix: &str) -> Result<Memory> {
-        let memory = self.repo.get_memory_by_prefix(prefix)?;
-        self.repo.delete_memory(&memory.id)?;
-        let doc_path = self.docs_dir.join(format!("{}.md", memory.id));
-        match fs::remove_file(&doc_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(MemoirError::io(doc_path, err)),
-        }
-        Ok(memory)
-    }
-
-    pub fn import(&mut self, request: ImportRequest) -> Result<ImportReport> {
-        let walker = globwalk::GlobWalkerBuilder::from_patterns(&request.dir, &[&request.pattern])
-            .case_insensitive(false)
-            .build()
-            .map_err(|err| MemoirError::InvalidPattern {
-                pattern: request.pattern.clone(),
-                message: err.to_string(),
-            })?;
-
-        let mut entries = walker
-            .into_iter()
-            .filter_map(std::result::Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| entry.path().to_path_buf())
-            .collect::<Vec<_>>();
-        entries.sort();
-
-        let mut report = ImportReport::default();
-        for path in entries {
-            match self.add(AddRequest {
-                title: None,
-                summary: None,
-                content_path: path.clone(),
-                tags: request.tags.clone(),
-            }) {
-                Ok(memory) => report.imported.push(memory.id),
-                Err(err) => report.failed.push(ImportFailure {
-                    path,
-                    error: err.to_string(),
-                }),
-            }
-        }
-        Ok(report)
-    }
-
-    pub fn tag_counts(&self) -> Result<Vec<TagCount>> {
-        self.repo.tag_counts()
-    }
-
-    pub fn stats(&self) -> Result<Stats> {
-        let top_tags = self.repo.tag_counts()?;
-        Ok(Stats {
-            memory_count: self.repo.memory_count()?,
-            tag_count: top_tags.len(),
-            docs_dir: self.docs_dir.clone(),
-            top_tags,
-        })
-    }
-
-    pub fn render_markdown(&self, memory: &Memory) -> Result<String> {
-        let frontmatter = StoredFrontmatter {
-            title: &memory.title,
-            date: &memory.updated_at,
-            summary: &memory.summary,
-            tag: &memory.tags,
-            source: &memory.source,
-        };
-        let serialized = serde_yaml::to_string(&frontmatter)?;
-        let yaml = serialized
-            .strip_prefix("---\n")
-            .unwrap_or(serialized.as_str())
-            .trim_end()
-            .to_string();
-        Ok(format!("---\n{yaml}\n---\n\n{}", memory.content))
-    }
-
-    fn generate_unique_id(&self) -> Result<String> {
-        for _ in 0..8 {
-            let candidate = Uuid::new_v4().simple().to_string();
-            if !self.repo.id_exists(&candidate)? {
-                return Ok(candidate);
-            }
-        }
-        Ok(Uuid::new_v4().simple().to_string())
-    }
-
-    fn write_memory_document(&self, memory: &Memory) -> Result<()> {
-        let doc_path = self.docs_dir.join(format!("{}.md", memory.id));
-        let rendered = self.render_markdown(memory)?;
-        fs::write(&doc_path, rendered).map_err(|err| MemoirError::io(doc_path, err))?;
-        Ok(())
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct StoredFrontmatter<'a> {
-    title: &'a str,
-    date: &'a str,
-    summary: &'a str,
-    tag: &'a [String],
-    source: &'a str,
-}
-
-pub fn default_root() -> Result<PathBuf> {
-    dirs::home_dir()
-        .map(|path| path.join(".memoir"))
-        .ok_or(MemoirError::HomeDirectoryUnavailable)
-}
-
-fn canonical_path_string(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn sanitize_non_empty(input: Option<String>) -> Option<String> {
-    input.and_then(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            None
+        if segments.is_empty() {
+            Ok(None)
         } else {
-            Some(trimmed.to_string())
+            Ok(Some(segments.join("/")))
         }
-    })
+    }
+
+    fn target_path(&self, id: &str, category: Option<&str>) -> PathBuf {
+        let mut path = self.root.clone();
+        if let Some(category) = category {
+            for segment in category.split('/') {
+                path.push(segment);
+            }
+        }
+        path.push(format!("{id}.md"));
+        path
+    }
+
+    fn display_path(&self, path: &Path) -> PathBuf {
+        diff_paths(path, &self.cwd).unwrap_or_else(|| path.to_path_buf())
+    }
 }
 
-fn highlight_terms(summary: &str, terms: &[String]) -> String {
-    let mut highlighted = summary.to_string();
-    let mut ordered_terms = terms.to_vec();
-    ordered_terms.sort_by_key(|term| usize::MAX - term.chars().count());
-    ordered_terms.dedup();
-    for term in ordered_terms {
-        if term.is_empty() {
+fn single_issue(issue: CheckIssue) -> MemoirError {
+    MemoirError::ValidationFailed(IssueList(vec![issue]))
+}
+
+fn io_error(err: walkdir::Error) -> std::io::Error {
+    err.into_io_error()
+        .unwrap_or_else(|| std::io::Error::other("walkdir traversal error"))
+}
+
+fn absolutize(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn current_timestamp() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn normalize_title(value: &str) -> Result<String> {
+    let title = value.trim();
+    if title.is_empty() {
+        return Err(MemoirError::EmptyTitle);
+    }
+    Ok(title.to_string())
+}
+
+fn normalize_keywords(keywords: Vec<String>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for keyword in keywords {
+        let trimmed = keyword.trim().to_lowercase();
+        if trimmed.is_empty() {
             continue;
         }
-        highlighted = highlighted.replace(&term, &format!("【{term}】"));
+        if seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+        }
     }
-    highlighted
+    if out.is_empty() {
+        return Err(MemoirError::EmptyKeywords);
+    }
+    Ok(out)
+}
+
+fn normalize_category(value: Option<String>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') || trimmed.contains("//") {
+        return Err(MemoirError::InvalidCategory {
+            value: value.to_string(),
+        });
+    }
+    let segments = trimmed.split('/').collect::<Vec<_>>();
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    for segment in &segments {
+        validate_category_segment(segment)?;
+    }
+    Ok(Some(segments.join("/")))
+}
+
+fn validate_category_segment(segment: &str) -> Result<()> {
+    if segment.is_empty() || matches!(segment, "." | "..") {
+        return Err(MemoirError::InvalidCategory {
+            value: segment.to_string(),
+        });
+    }
+    if !segment
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    {
+        return Err(MemoirError::InvalidCategory {
+            value: segment.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_id(id: &str) -> Result<()> {
+    if id.len() != SHORT_ID_LEN
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+    {
+        return Err(MemoirError::InvalidId { id: id.to_string() });
+    }
+    Ok(())
+}
+
+fn short_id() -> String {
+    Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(SHORT_ID_LEN)
+        .collect()
+}
+
+fn sort_documents(documents: &mut [StoredMemory], sort_by: SortBy) {
+    match sort_by {
+        SortBy::Date => documents.sort_by(|left, right| {
+            right
+                .date
+                .cmp(&left.date)
+                .then_with(|| left.display_path.cmp(&right.display_path))
+        }),
+        SortBy::Title => documents.sort_by(|left, right| {
+            left.title
+                .to_lowercase()
+                .cmp(&right.title.to_lowercase())
+                .then_with(|| left.display_path.cmp(&right.display_path))
+        }),
+        SortBy::Path => documents.sort_by(|left, right| left.display_path.cmp(&right.display_path)),
+    }
+}
+
+fn category_matches(document_category: Option<&str>, filter: Option<&str>) -> bool {
+    match filter {
+        None => true,
+        Some(filter) => match document_category {
+            Some(category) => category == filter || category.starts_with(&format!("{filter}/")),
+            None => false,
+        },
+    }
+}
+
+fn display_summary(summary: Option<&str>, body: &str) -> String {
+    match summary {
+        Some(summary) if !summary.trim().is_empty() => summary.trim().to_string(),
+        _ => generate_summary(body),
+    }
+}
+
+fn score_body(body: &str, keywords: &[String]) -> usize {
+    let lowered = body.to_lowercase();
+    keywords
+        .iter()
+        .map(|keyword| lowered.match_indices(keyword).count())
+        .sum()
+}
+
+fn path_to_string(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::fs;
 
     use tempfile::tempdir;
 
     use super::*;
-    use crate::model::{AddRequest, ImportRequest, ListOptions, SearchOptions, UpdateRequest};
 
-    fn write_file(path: &Path, content: &[u8]) {
-        fs::write(path, content).unwrap();
+    fn is_short_id(value: &str) -> bool {
+        value.len() == SHORT_ID_LEN
+            && value
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
     }
 
-    fn service() -> (tempfile::TempDir, MemoirService) {
+    fn init_service(dir: &Path) -> MemoirService {
+        let service = MemoirService::from_root_with_cwd(Path::new(".memoir"), dir);
+        fs::create_dir_all(service.root()).unwrap();
+        service
+    }
+
+    #[test]
+    fn init_creates_root_directory() {
         let dir = tempdir().unwrap();
-        let service = MemoirService::open(dir.path()).unwrap();
-        (dir, service)
+        let service = init_service(dir.path());
+        assert!(service.root().ends_with(".memoir"));
+        assert!(dir.path().join(".memoir").is_dir());
     }
 
     #[test]
-    fn add_persists_memory_and_document_copy() {
-        let (dir, mut service) = service();
-        let source = dir.path().join("note.md");
-        write_file(&source, b"# Heading\n\ncontent body");
+    fn add_creates_uuid_named_file_under_category() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.md");
+        fs::write(&source, "---\nignored: yes\n---\nbody from source").unwrap();
 
-        let memory = service
+        let service = init_service(dir.path());
+        let entry = service
             .add(AddRequest {
-                title: None,
-                summary: None,
-                content_path: source.clone(),
-                tags: vec!["rust".to_string()],
+                filepath: source.clone(),
+                title: "Memory title".to_string(),
+                summary: Some("short summary".to_string()),
+                date: Some("2026-04-08 21:00:00".to_string()),
+                category: Some("security/binary".to_string()),
             })
             .unwrap();
 
-        assert_eq!(memory.title, "Heading");
-        assert_eq!(memory.tags, vec!["rust".to_string()]);
-        let copied =
-            fs::read_to_string(dir.path().join("docs").join(format!("{}.md", memory.id))).unwrap();
-        assert!(copied.contains("title: Heading"));
-        assert!(copied.contains("content body"));
+        assert!(is_short_id(&entry.id));
+        assert!(entry.path.starts_with(".memoir/security/binary"));
+        let stored = fs::read_to_string(dir.path().join(&entry.path)).unwrap();
+        assert!(stored.contains("title: Memory title"));
+        assert!(stored.contains("summary: short summary"));
+        assert!(stored.contains("body from source"));
+        assert!(stored.contains("ignored: yes"));
     }
 
     #[test]
-    fn add_merges_frontmatter_and_cli_metadata() {
-        let (dir, mut service) = service();
-        let source = dir.path().join("frontmatter.md");
-        write_file(
-            &source,
-            b"---\ntitle: FM title\nsummary: FM summary\ntag:\n  - rust\n  - note\n---\nbody",
-        );
+    fn list_filters_by_category_and_sorts() {
+        let dir = tempdir().unwrap();
+        let alpha = dir.path().join("alpha.md");
+        let beta = dir.path().join("beta.md");
+        let gamma = dir.path().join("gamma.md");
+        fs::write(&alpha, "alpha body").unwrap();
+        fs::write(&beta, "beta body").unwrap();
+        fs::write(&gamma, "gamma body").unwrap();
 
-        let memory = service
-            .add(AddRequest {
-                title: Some("CLI title".to_string()),
-                summary: None,
-                content_path: source,
-                tags: vec!["cli".to_string(), "note".to_string()],
-            })
-            .unwrap();
-
-        assert_eq!(memory.title, "CLI title");
-        assert_eq!(memory.summary, "FM summary");
-        assert_eq!(
-            memory.tags,
-            vec!["cli".to_string(), "note".to_string(), "rust".to_string()]
-        );
-    }
-
-    #[test]
-    fn show_accepts_unique_short_prefix() {
-        let (dir, mut service) = service();
-        let source = dir.path().join("note.md");
-        write_file(&source, b"body");
-        let memory = service
-            .add(AddRequest {
-                title: Some("short".to_string()),
-                summary: None,
-                content_path: source,
-                tags: Vec::new(),
-            })
-            .unwrap();
-
-        let fetched = service.show(&memory.id[..8]).unwrap();
-        assert_eq!(fetched.id, memory.id);
-    }
-
-    #[test]
-    fn list_supports_pagination_and_tag_filter() {
-        let (dir, mut service) = service();
-        let a = dir.path().join("a.md");
-        let b = dir.path().join("b.md");
-        write_file(&a, b"alpha");
-        write_file(&b, b"beta");
+        let service = init_service(dir.path());
         service
             .add(AddRequest {
-                title: Some("a".to_string()),
+                filepath: alpha.clone(),
+                title: "Zulu".to_string(),
                 summary: None,
-                content_path: a,
-                tags: vec!["rust".to_string(), "cli".to_string()],
+                date: Some("2026-04-08 21:00:00".to_string()),
+                category: Some("cat/a".to_string()),
             })
             .unwrap();
         service
             .add(AddRequest {
-                title: Some("b".to_string()),
+                filepath: beta.clone(),
+                title: "Alpha".to_string(),
                 summary: None,
-                content_path: b,
-                tags: vec!["rust".to_string()],
+                date: Some("2026-04-08 22:00:00".to_string()),
+                category: Some("cat/a/deep".to_string()),
+            })
+            .unwrap();
+        service
+            .add(AddRequest {
+                filepath: gamma.clone(),
+                title: "Middle".to_string(),
+                summary: None,
+                date: Some("2026-04-08 20:00:00".to_string()),
+                category: Some("cat/b".to_string()),
             })
             .unwrap();
 
-        let filtered = service
+        let by_category = service
             .list(ListOptions {
-                tags: vec!["rust".to_string(), "cli".to_string()],
-                limit: 10,
-                offset: 0,
+                limit: 20,
+                category: Some("cat/a".to_string()),
+                sort_by: SortBy::Date,
             })
             .unwrap();
-        assert_eq!(filtered.len(), 1);
+        assert_eq!(by_category.len(), 2);
+        assert_eq!(by_category[0].title, "Alpha");
 
-        let paged = service
+        let by_title = service
             .list(ListOptions {
-                tags: Vec::new(),
-                limit: 1,
-                offset: 1,
+                limit: 20,
+                category: None,
+                sort_by: SortBy::Title,
             })
             .unwrap();
-        assert_eq!(paged.len(), 1);
+        assert_eq!(by_title[0].title, "Alpha");
+        assert_eq!(by_title[1].title, "Middle");
+        assert_eq!(by_title[2].title, "Zulu");
     }
 
     #[test]
-    fn search_highlights_terms_and_honors_tags() {
-        let (dir, mut service) = service();
-        let rust = dir.path().join("rust.md");
-        let other = dir.path().join("other.md");
-        write_file(&rust, b"ownership and borrowing in rust");
-        write_file(&other, b"ownership in something else");
+    fn search_is_case_insensitive_and_only_looks_at_body() {
+        let dir = tempdir().unwrap();
+        let one = dir.path().join("one.md");
+        let two = dir.path().join("two.md");
+        let three = dir.path().join("three.md");
+        fs::write(&one, "Borrow checker in BODY").unwrap();
+        fs::write(&two, "nothing relevant").unwrap();
+        fs::write(&three, "borrow borrow elsewhere").unwrap();
+
+        let service = init_service(dir.path());
         service
             .add(AddRequest {
-                title: Some("Rust ownership".to_string()),
-                summary: None,
-                content_path: rust,
-                tags: vec!["rust".to_string()],
+                filepath: one,
+                title: "Title says nothing".to_string(),
+                summary: Some("borrow in summary only".to_string()),
+                date: Some("2026-04-08 21:00:00".to_string()),
+                category: Some("notes".to_string()),
             })
             .unwrap();
         service
             .add(AddRequest {
-                title: Some("Other".to_string()),
+                filepath: two,
+                title: "borrow title".to_string(),
+                summary: Some("borrow summary".to_string()),
+                date: Some("2026-04-08 21:05:00".to_string()),
+                category: Some("notes".to_string()),
+            })
+            .unwrap();
+        service
+            .add(AddRequest {
+                filepath: three,
+                title: "Repeated".to_string(),
                 summary: None,
-                content_path: other,
-                tags: vec!["other".to_string()],
+                date: Some("2026-04-08 21:10:00".to_string()),
+                category: Some("notes/deep".to_string()),
             })
             .unwrap();
 
         let hits = service
-            .search(
-                "ownership",
-                SearchOptions {
-                    tags: vec!["rust".to_string()],
-                    limit: 10,
-                },
-            )
+            .search(SearchOptions {
+                keywords: vec!["BoRrOw".to_string(), "checker".to_string()],
+                limit: 10,
+                category: Some("notes".to_string()),
+            })
             .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].snippet.contains("【ownership】"));
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.entry.title == "Repeated"));
+        assert!(hits
+            .iter()
+            .any(|hit| hit.entry.title == "Title says nothing"));
     }
 
     #[test]
-    fn long_sequence_add_search_add_update_delete_keeps_indexes_consistent() {
-        let (dir, mut service) = service();
+    fn update_can_change_frontmatter_body_and_category() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.md");
+        let replacement = dir.path().join("replacement.md");
+        fs::write(&source, "old body").unwrap();
+        fs::write(&replacement, "new body text").unwrap();
+
+        let service = init_service(dir.path());
+        let added = service
+            .add(AddRequest {
+                filepath: source,
+                title: "Original".to_string(),
+                summary: Some("original summary".to_string()),
+                date: Some("2026-04-08 21:00:00".to_string()),
+                category: Some("draft".to_string()),
+            })
+            .unwrap();
+
+        let updated = service
+            .update(
+                &added.id,
+                UpdateRequest {
+                    title: Some("Updated".to_string()),
+                    summary: None,
+                    clear_summary: true,
+                    date: Some("2026-04-08 22:00:00".to_string()),
+                    category: Some("published/final".to_string()),
+                    clear_category: false,
+                    filepath: Some(replacement),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(updated.title, "Updated");
+        assert_eq!(updated.date, "2026-04-08 22:00:00");
+        assert!(updated.path.starts_with(".memoir/published/final"));
+        assert_eq!(updated.summary, "new body text");
+    }
+
+    #[test]
+    fn remove_deletes_target_file() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.md");
+        fs::write(&source, "body").unwrap();
+
+        let service = init_service(dir.path());
+        let entry = service
+            .add(AddRequest {
+                filepath: source,
+                title: "Title".to_string(),
+                summary: None,
+                date: Some("2026-04-08 21:00:00".to_string()),
+                category: None,
+            })
+            .unwrap();
+        let removed = service.remove(&entry.id).unwrap();
+        assert_eq!(removed.id, entry.id);
+        assert!(!dir.path().join(&entry.path).exists());
+    }
+
+    #[test]
+    fn check_reports_invalid_files_and_duplicate_ids() {
+        let dir = tempdir().unwrap();
+        let service = init_service(dir.path());
+        fs::create_dir_all(dir.path().join(".memoir/bad/category")).unwrap();
+        fs::write(
+            dir.path().join(".memoir/bad/category/not-a-uuid.md"),
+            "---\ntitle: Bad\ndate: 2026-04-08 21:00:00\nsource: nope\n---\nbody",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join(".memoir/dup")).unwrap();
+        fs::create_dir_all(dir.path().join(".memoir/other")).unwrap();
+        let duplicate_id = short_id();
+        fs::write(
+            dir.path().join(".memoir/dup").join(format!("{duplicate_id}.md")),
+            "---\ntitle: One\ndate: 2026-04-08 21:00:00\n---\nbody one",
+        )
+        .unwrap();
+        fs::write(
+            dir.path()
+                .join(".memoir/other")
+                .join(format!("{duplicate_id}.md")),
+            "---\ntitle: Two\ndate: 2026-04-08 21:00:00\n---\nbody two",
+        )
+        .unwrap();
+
+        let report = service.check().unwrap();
+        assert_eq!(report.checked_files, 3);
+        assert!(report.issues.iter().any(|issue| issue.field == "id"));
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("unsupported field")));
+    }
+
+    #[test]
+    fn long_sequence_add_update_search_remove_and_check() {
+        let dir = tempdir().unwrap();
         let first = dir.path().join("first.md");
         let second = dir.path().join("second.md");
-        write_file(&first, b"rust ownership basics and borrowing");
-        write_file(&second, b"advanced ownership patterns for async rust");
-
-        let first_memory = service
-            .add(AddRequest {
-                title: Some("First".to_string()),
-                summary: None,
-                content_path: first,
-                tags: vec!["rust".to_string()],
-            })
-            .unwrap();
-
-        let first_hits = service
-            .search(
-                "ownership",
-                SearchOptions {
-                    tags: vec!["rust".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(first_hits.len(), 1);
-        assert_eq!(first_hits[0].memory.id, first_memory.id);
-
-        let second_memory = service
-            .add(AddRequest {
-                title: Some("Second".to_string()),
-                summary: None,
-                content_path: second,
-                tags: vec!["rust".to_string()],
-            })
-            .unwrap();
-
-        let combined_hits = service
-            .search(
-                "ownership",
-                SearchOptions {
-                    tags: vec!["rust".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        let combined_ids = combined_hits
-            .iter()
-            .map(|hit| hit.memory.id.clone())
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            combined_ids,
-            BTreeSet::from([first_memory.id.clone(), second_memory.id.clone()])
-        );
-
         let replacement = dir.path().join("replacement.md");
-        write_file(
-            &replacement,
-            b"---\ntitle: First archived\nsummary: archived note\n---\nborrow-checker notes after archive",
-        );
+        fs::write(&first, "thread state baseline").unwrap();
+        fs::write(&second, "thread repair sequence").unwrap();
+        fs::write(&replacement, "agent repair sequence updated").unwrap();
 
-        let updated = service
-            .update(
-                &first_memory.id[..8],
-                UpdateRequest {
-                    title: None,
-                    summary: None,
-                    content_path: Some(replacement),
-                    tags: Some(vec!["archived".to_string()]),
-                },
-            )
-            .unwrap();
-        assert_eq!(updated.title, "First archived");
-        assert_eq!(updated.tags, vec!["archived".to_string()]);
+        let service = init_service(dir.path());
 
-        let rust_hits_after_update = service
-            .search(
-                "ownership",
-                SearchOptions {
-                    tags: vec!["rust".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(rust_hits_after_update.len(), 1);
-        assert_eq!(rust_hits_after_update[0].memory.id, second_memory.id);
-
-        let archived_hits = service
-            .search(
-                "borrow-checker",
-                SearchOptions {
-                    tags: vec!["archived".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(archived_hits.len(), 1);
-        assert_eq!(archived_hits[0].memory.id, first_memory.id);
-
-        service.delete(&second_memory.id[..8]).unwrap();
-
-        let ownership_hits_after_delete = service
-            .search("ownership", SearchOptions::default())
-            .unwrap();
-        assert_eq!(ownership_hits_after_delete.len(), 0);
-
-        let list = service.list(ListOptions::default()).unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, first_memory.id);
-
-        let stats = service.stats().unwrap();
-        assert_eq!(stats.memory_count, 1);
-        assert_eq!(stats.tag_count, 1);
-        assert_eq!(
-            stats.top_tags,
-            vec![TagCount {
-                tag: "archived".to_string(),
-                count: 1
-            }]
-        );
-        assert!(
-            !dir.path()
-                .join("docs")
-                .join(format!("{}.md", second_memory.id))
-                .exists()
-        );
-    }
-
-    #[test]
-    fn long_sequence_import_add_delete_and_requery_stays_consistent() {
-        let (dir, mut service) = service();
-        let import_dir = dir.path().join("import-seq");
-        fs::create_dir_all(&import_dir).unwrap();
-        write_file(&import_dir.join("a.md"), b"thread message constraints");
-        write_file(&import_dir.join("b.md"), b"thread state transitions");
-
-        let report = service
-            .import(ImportRequest {
-                dir: import_dir,
-                pattern: "**/*.md".to_string(),
-                tags: vec!["batch".to_string()],
-            })
-            .unwrap();
-        assert_eq!(report.imported.len(), 2);
-        assert_eq!(report.failed.len(), 0);
-
-        let imported_hits = service
-            .search(
-                "thread",
-                SearchOptions {
-                    tags: vec!["batch".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(imported_hits.len(), 2);
-
-        let manual = dir.path().join("manual.md");
-        write_file(&manual, b"thread recovery handbook");
-        let manual_memory = service
+        let first_entry = service
             .add(AddRequest {
-                title: Some("Manual".to_string()),
+                filepath: first,
+                title: "First".to_string(),
                 summary: None,
-                content_path: manual,
-                tags: vec!["manual".to_string()],
+                date: Some("2026-04-08 21:00:00".to_string()),
+                category: Some("ops".to_string()),
+            })
+            .unwrap();
+        let second_entry = service
+            .add(AddRequest {
+                filepath: second,
+                title: "Second".to_string(),
+                summary: None,
+                date: Some("2026-04-08 21:05:00".to_string()),
+                category: Some("ops".to_string()),
             })
             .unwrap();
 
-        let all_thread_hits = service.search("thread", SearchOptions::default()).unwrap();
-        assert_eq!(all_thread_hits.len(), 3);
-
-        let imported_before_delete = service
-            .list(ListOptions {
-                tags: vec!["batch".to_string()],
+        let initial_hits = service
+            .search(SearchOptions {
+                keywords: vec!["thread".to_string()],
                 limit: 10,
-                offset: 0,
+                category: Some("ops".to_string()),
             })
             .unwrap();
-        assert_eq!(imported_before_delete.len(), 2);
+        assert_eq!(initial_hits.len(), 2);
 
-        service.delete(&imported_before_delete[0].id[..8]).unwrap();
-
-        let batch_hits_after_delete = service
-            .search(
-                "thread",
-                SearchOptions {
-                    tags: vec!["batch".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(batch_hits_after_delete.len(), 1);
-
-        let all_after_delete = service.search("thread", SearchOptions::default()).unwrap();
-        let remaining_ids = all_after_delete
-            .iter()
-            .map(|hit| hit.memory.id.clone())
-            .collect::<BTreeSet<_>>();
-        assert_eq!(all_after_delete.len(), 2);
-        assert!(remaining_ids.contains(&manual_memory.id));
-
-        let stats = service.stats().unwrap();
-        assert_eq!(stats.memory_count, 2);
-        assert_eq!(
-            service.tag_counts().unwrap(),
-            vec![
-                TagCount {
-                    tag: "batch".to_string(),
-                    count: 1
-                },
-                TagCount {
-                    tag: "manual".to_string(),
-                    count: 1
-                }
-            ]
-        );
-    }
-
-    #[test]
-    fn long_sequence_multiple_updates_keep_show_list_and_search_in_sync() {
-        let (dir, mut service) = service();
-        let original = dir.path().join("original.md");
-        write_file(&original, b"alpha beta baseline content");
-        let memory = service
-            .add(AddRequest {
-                title: Some("Baseline".to_string()),
-                summary: None,
-                content_path: original,
-                tags: vec!["draft".to_string()],
-            })
-            .unwrap();
-
-        let alpha_hits = service.search("alpha", SearchOptions::default()).unwrap();
-        assert_eq!(alpha_hits.len(), 1);
-        assert_eq!(alpha_hits[0].memory.id, memory.id);
-
-        let revision_one = dir.path().join("revision-one.md");
-        write_file(
-            &revision_one,
-            b"---\ntitle: Revision one\nsummary: summary one\ntag:\n  - review\n---\ngamma delta review body",
-        );
-        let updated_once = service
-            .update(
-                &memory.id[..8],
-                UpdateRequest {
-                    title: None,
-                    summary: None,
-                    content_path: Some(revision_one),
-                    tags: Some(vec!["review".to_string(), "draft".to_string()]),
-                },
-            )
-            .unwrap();
-        assert_eq!(updated_once.title, "Revision one");
-        assert_eq!(
-            updated_once.tags,
-            vec!["draft".to_string(), "review".to_string()]
-        );
-
-        assert_eq!(
-            service
-                .search("alpha", SearchOptions::default())
-                .unwrap()
-                .len(),
-            0
-        );
-        let gamma_hits = service
-            .search(
-                "gamma",
-                SearchOptions {
-                    tags: vec!["review".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(gamma_hits.len(), 1);
-        assert_eq!(gamma_hits[0].memory.id, memory.id);
-
-        let revision_two = dir.path().join("revision-two.md");
-        write_file(&revision_two, b"epsilon zeta stable release notes");
-        let updated_twice = service
-            .update(
-                &memory.id[..8],
-                UpdateRequest {
-                    title: Some("Revision two".to_string()),
-                    summary: Some("stable summary".to_string()),
-                    content_path: Some(revision_two),
-                    tags: Some(vec!["stable".to_string()]),
-                },
-            )
-            .unwrap();
-        assert_eq!(updated_twice.title, "Revision two");
-        assert_eq!(updated_twice.summary, "stable summary");
-        assert_eq!(updated_twice.tags, vec!["stable".to_string()]);
-
-        assert_eq!(
-            service
-                .search("gamma", SearchOptions::default())
-                .unwrap()
-                .len(),
-            0
-        );
-        let epsilon_hits = service
-            .search(
-                "epsilon",
-                SearchOptions {
-                    tags: vec!["stable".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(epsilon_hits.len(), 1);
-        assert_eq!(epsilon_hits[0].memory.id, memory.id);
-
-        let shown = service.show(&memory.id[..8]).unwrap();
-        assert_eq!(shown.title, "Revision two");
-        assert_eq!(shown.summary, "stable summary");
-        assert_eq!(shown.tags, vec!["stable".to_string()]);
-
-        let listed = service
-            .list(ListOptions {
-                tags: vec!["stable".to_string()],
-                limit: 10,
-                offset: 0,
-            })
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].title, "Revision two");
-        assert_eq!(service.stats().unwrap().memory_count, 1);
-        assert_eq!(
-            service.tag_counts().unwrap(),
-            vec![TagCount {
-                tag: "stable".to_string(),
-                count: 1
-            }]
-        );
-    }
-
-    #[test]
-    fn long_sequence_delete_then_readd_same_topic_produces_clean_replacement_state() {
-        let (dir, mut service) = service();
-        let first = dir.path().join("first-replace.md");
-        write_file(&first, b"ownership replacement original");
-        let old_memory = service
-            .add(AddRequest {
-                title: Some("Original".to_string()),
-                summary: None,
-                content_path: first,
-                tags: vec!["series".to_string()],
-            })
-            .unwrap();
-
-        let original_hits = service
-            .search(
-                "replacement",
-                SearchOptions {
-                    tags: vec!["series".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(original_hits.len(), 1);
-        assert_eq!(original_hits[0].memory.id, old_memory.id);
-
-        service.delete(&old_memory.id[..8]).unwrap();
-        assert_eq!(
-            service
-                .search("replacement", SearchOptions::default())
-                .unwrap()
-                .len(),
-            0
-        );
-        assert!(service.show(&old_memory.id).is_err());
-        assert!(
-            !dir.path()
-                .join("docs")
-                .join(format!("{}.md", old_memory.id))
-                .exists()
-        );
-
-        let second = dir.path().join("second-replace.md");
-        write_file(&second, b"ownership replacement recreated");
-        let new_memory = service
-            .add(AddRequest {
-                title: Some("Recreated".to_string()),
-                summary: None,
-                content_path: second,
-                tags: vec!["series".to_string(), "fresh".to_string()],
-            })
-            .unwrap();
-        assert_ne!(new_memory.id, old_memory.id);
-
-        let replacement_hits = service
-            .search(
-                "replacement",
-                SearchOptions {
-                    tags: vec!["series".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(replacement_hits.len(), 1);
-        assert_eq!(replacement_hits[0].memory.id, new_memory.id);
-        assert_eq!(replacement_hits[0].memory.title, "Recreated");
-
-        let listed = service
-            .list(ListOptions {
-                tags: vec!["fresh".to_string()],
-                limit: 10,
-                offset: 0,
-            })
-            .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, new_memory.id);
-
-        assert_eq!(service.stats().unwrap().memory_count, 1);
-        assert_eq!(
-            service.tag_counts().unwrap(),
-            vec![
-                TagCount {
-                    tag: "fresh".to_string(),
-                    count: 1
-                },
-                TagCount {
-                    tag: "series".to_string(),
-                    count: 1
-                }
-            ]
-        );
-    }
-
-    #[test]
-    fn long_sequence_multi_round_import_keeps_failures_isolated_and_counts_correct() {
-        let (dir, mut service) = service();
-        let first_round = dir.path().join("round-one");
-        fs::create_dir_all(&first_round).unwrap();
-        write_file(&first_round.join("good-a.md"), b"agent memory first");
-        write_file(
-            &first_round.join("bad-frontmatter.md"),
-            b"---\nunknown: 1\n---\nbody",
-        );
-        write_file(&first_round.join("bad-utf8.md"), &[0x80, 0x81, 0x82]);
-
-        let round_one = service
-            .import(ImportRequest {
-                dir: first_round,
-                pattern: "**/*.md".to_string(),
-                tags: vec!["round1".to_string()],
-            })
-            .unwrap();
-        assert_eq!(round_one.imported.len(), 1);
-        assert_eq!(round_one.failed.len(), 2);
-        assert_eq!(service.stats().unwrap().memory_count, 1);
-
-        let second_round = dir.path().join("round-two");
-        fs::create_dir_all(second_round.join("nested")).unwrap();
-        write_file(
-            &second_round.join("nested").join("good-b.md"),
-            b"agent memory second",
-        );
-        write_file(&second_round.join("good-c.md"), b"agent memory third");
-        write_file(&second_round.join("ignored.txt"), b"skip");
-
-        let round_two = service
-            .import(ImportRequest {
-                dir: second_round,
-                pattern: "**/*.md".to_string(),
-                tags: vec!["round2".to_string()],
-            })
-            .unwrap();
-        assert_eq!(round_two.imported.len(), 2);
-        assert_eq!(round_two.failed.len(), 0);
-
-        let all_hits = service.search("agent", SearchOptions::default()).unwrap();
-        assert_eq!(all_hits.len(), 3);
-
-        let round_one_hits = service
-            .search(
-                "agent",
-                SearchOptions {
-                    tags: vec!["round1".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(round_one_hits.len(), 1);
-
-        let round_two_hits = service
-            .search(
-                "agent",
-                SearchOptions {
-                    tags: vec!["round2".to_string()],
-                    limit: 10,
-                },
-            )
-            .unwrap();
-        assert_eq!(round_two_hits.len(), 2);
-
-        let round_two_list = service
-            .list(ListOptions {
-                tags: vec!["round2".to_string()],
-                limit: 10,
-                offset: 0,
-            })
-            .unwrap();
-        service.delete(&round_two_list[0].id[..8]).unwrap();
-
-        let hits_after_delete = service.search("agent", SearchOptions::default()).unwrap();
-        assert_eq!(hits_after_delete.len(), 2);
-        let remaining_tags = service.tag_counts().unwrap();
-        assert_eq!(
-            remaining_tags,
-            vec![
-                TagCount {
-                    tag: "round1".to_string(),
-                    count: 1
-                },
-                TagCount {
-                    tag: "round2".to_string(),
-                    count: 1
-                }
-            ]
-        );
-        let stats_after_delete = service.stats().unwrap();
-        assert_eq!(stats_after_delete.memory_count, 2);
-        assert_eq!(stats_after_delete.tag_count, 2);
-    }
-
-    #[test]
-    fn update_applies_content_frontmatter_and_explicit_tags() {
-        let (dir, mut service) = service();
-        let original = dir.path().join("origin.md");
-        write_file(&original, b"plain body");
-        let memory = service
-            .add(AddRequest {
-                title: Some("origin".to_string()),
-                summary: None,
-                content_path: original,
-                tags: vec!["old".to_string()],
-            })
-            .unwrap();
-
-        let replacement = dir.path().join("replacement.md");
-        write_file(
-            &replacement,
-            b"---\ntitle: replacement\nsummary: repl summary\ntag:\n  - from-file\n---\nnew body",
-        );
-
-        let updated = service
-            .update(
-                &memory.id,
-                UpdateRequest {
-                    title: None,
-                    summary: None,
-                    content_path: Some(replacement),
-                    tags: Some(vec!["explicit".to_string()]),
-                },
-            )
-            .unwrap();
-
-        assert_eq!(updated.title, "replacement");
-        assert_eq!(updated.summary, "repl summary");
-        assert_eq!(
-            updated.tags,
-            vec!["explicit".to_string(), "from-file".to_string()]
-        );
-        assert_eq!(updated.content, "new body");
-    }
-
-    #[test]
-    fn update_without_changes_fails() {
-        let (dir, mut service) = service();
-        let source = dir.path().join("note.md");
-        write_file(&source, b"body");
-        let memory = service
-            .add(AddRequest {
-                title: Some("t".to_string()),
-                summary: None,
-                content_path: source,
-                tags: Vec::new(),
-            })
-            .unwrap();
-
-        let error = service
-            .update(&memory.id, UpdateRequest::default())
-            .unwrap_err();
-        assert!(matches!(error, MemoirError::EmptyUpdate));
-    }
-
-    #[test]
-    fn update_can_clear_tags_and_regenerate_summary() {
-        let (dir, mut service) = service();
-        let original = dir.path().join("note.md");
-        write_file(&original, b"old body");
-        let memory = service
-            .add(AddRequest {
-                title: Some("t".to_string()),
-                summary: Some("manual summary".to_string()),
-                content_path: original,
-                tags: vec!["rust".to_string()],
-            })
-            .unwrap();
-
-        let replacement = dir.path().join("replacement.md");
-        write_file(
-            &replacement,
-            b"this replacement body should become the generated summary",
-        );
-
-        let updated = service
-            .update(
-                &memory.id,
-                UpdateRequest {
-                    title: None,
-                    summary: None,
-                    content_path: Some(replacement),
-                    tags: Some(Vec::new()),
-                },
-            )
-            .unwrap();
-
-        assert!(updated.tags.is_empty());
-        assert_eq!(
-            updated.summary,
-            "this replacement body should become the generated summary"
-        );
-    }
-
-    #[test]
-    fn delete_removes_document_and_memory() {
-        let (dir, mut service) = service();
-        let source = dir.path().join("note.md");
-        write_file(&source, b"body");
-        let memory = service
-            .add(AddRequest {
-                title: Some("t".to_string()),
-                summary: None,
-                content_path: source,
-                tags: Vec::new(),
-            })
-            .unwrap();
-
-        service.delete(&memory.id[..8]).unwrap();
-        assert!(
-            !dir.path()
-                .join("docs")
-                .join(format!("{}.md", memory.id))
-                .exists()
-        );
-        let error = service.show(&memory.id).unwrap_err();
-        assert!(matches!(error, MemoirError::IdPrefixNotFound { .. }));
-    }
-
-    #[test]
-    fn add_reports_invalid_utf8_input() {
-        let (dir, mut service) = service();
-        let source = dir.path().join("bad.md");
-        write_file(&source, &[0x80, 0x81, 0x82]);
-
-        let error = service
-            .add(AddRequest {
-                title: None,
-                summary: None,
-                content_path: source,
-                tags: Vec::new(),
-            })
-            .unwrap_err();
-        assert!(matches!(error, MemoirError::Io { .. }));
-    }
-
-    #[test]
-    fn import_collects_failures_for_corrupt_and_unsupported_files() {
-        let (dir, mut service) = service();
-        let import_dir = dir.path().join("import");
-        fs::create_dir_all(&import_dir).unwrap();
-        write_file(&import_dir.join("good.md"), b"good body");
-        write_file(
-            &import_dir.join("bad-frontmatter.md"),
-            b"---\nunknown: true\n---\nbody",
-        );
-        write_file(&import_dir.join("bad-utf8.md"), &[0x80, 0x81, 0x82]);
-
-        let report = service
-            .import(ImportRequest {
-                dir: import_dir,
-                pattern: "**/*.md".to_string(),
-                tags: vec!["batch".to_string()],
-            })
-            .unwrap();
-
-        assert_eq!(report.imported.len(), 1);
-        assert_eq!(report.failed.len(), 2);
-        assert!(report.failed.iter().any(|failure| {
-            failure.path.ends_with("bad-frontmatter.md")
-                && failure.error.contains("unsupported frontmatter field")
-        }));
-        assert!(report.failed.iter().any(|failure| {
-            failure.path.ends_with("bad-utf8.md") && failure.error.contains("io error")
-        }));
-    }
-
-    #[test]
-    fn import_rejects_invalid_glob_pattern() {
-        let (dir, mut service) = service();
-        let import_dir = dir.path().join("import");
-        fs::create_dir_all(&import_dir).unwrap();
-
-        let error = service
-            .import(ImportRequest {
-                dir: import_dir,
-                pattern: "[".to_string(),
-                tags: Vec::new(),
-            })
-            .unwrap_err();
-        assert!(matches!(error, MemoirError::InvalidPattern { .. }));
-    }
-
-    #[test]
-    fn import_respects_pattern_and_nested_directories() {
-        let (dir, mut service) = service();
-        let import_dir = dir.path().join("import");
-        fs::create_dir_all(import_dir.join("nested")).unwrap();
-        write_file(&import_dir.join("skip.txt"), b"skip");
-        write_file(&import_dir.join("nested").join("keep.md"), b"nested body");
-
-        let report = service
-            .import(ImportRequest {
-                dir: import_dir,
-                pattern: "**/*.md".to_string(),
-                tags: Vec::new(),
-            })
-            .unwrap();
-
-        assert_eq!(report.imported.len(), 1);
-        assert_eq!(report.failed.len(), 0);
-    }
-
-    #[test]
-    fn tag_counts_and_stats_reflect_current_state() {
-        let (dir, mut service) = service();
-        let first = dir.path().join("a.md");
-        let second = dir.path().join("b.md");
-        write_file(&first, b"one");
-        write_file(&second, b"two");
         service
-            .add(AddRequest {
-                title: Some("a".to_string()),
-                summary: None,
-                content_path: first,
-                tags: vec!["rust".to_string(), "cli".to_string()],
-            })
-            .unwrap();
-        service
-            .add(AddRequest {
-                title: Some("b".to_string()),
-                summary: None,
-                content_path: second,
-                tags: vec!["rust".to_string()],
-            })
-            .unwrap();
-
-        assert_eq!(
-            service.tag_counts().unwrap(),
-            vec![
-                TagCount {
-                    tag: "rust".to_string(),
-                    count: 2
+            .update(
+                &first_entry.id,
+                UpdateRequest {
+                    title: Some("First updated".to_string()),
+                    summary: Some("manual".to_string()),
+                    clear_summary: false,
+                    date: Some("2026-04-08 21:10:00".to_string()),
+                    category: Some("ops/fixed".to_string()),
+                    clear_category: false,
+                    filepath: Some(replacement),
                 },
-                TagCount {
-                    tag: "cli".to_string(),
-                    count: 1
-                }
-            ]
-        );
+            )
+            .unwrap();
 
-        let stats = service.stats().unwrap();
-        assert_eq!(stats.memory_count, 2);
-        assert_eq!(stats.tag_count, 2);
-        assert_eq!(stats.docs_dir, dir.path().join("docs"));
+        let repaired_hits = service
+            .search(SearchOptions {
+                keywords: vec!["repair".to_string()],
+                limit: 10,
+                category: Some("ops".to_string()),
+            })
+            .unwrap();
+        assert_eq!(repaired_hits.len(), 2);
+        assert!(repaired_hits
+            .iter()
+            .any(|hit| hit.entry.title == "First updated"));
+
+        service.remove(&second_entry.id).unwrap();
+        let remaining = service
+            .list(ListOptions {
+                limit: 10,
+                category: Some("ops".to_string()),
+                sort_by: SortBy::Date,
+            })
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].title, "First updated");
+
+        let report = service.check().unwrap();
+        assert!(report.issues.is_empty());
     }
 
     #[test]
-    fn render_markdown_round_trips_metadata() {
-        let (_, service) = service();
-        let memory = Memory {
-            id: "abcd".to_string(),
-            title: "title".to_string(),
-            content: "body".to_string(),
-            summary: "sum".to_string(),
-            source: "/tmp/src.md".to_string(),
-            tags: vec!["rust".to_string()],
-            created_at: "2026-04-07 10:00:00".to_string(),
-            updated_at: "2026-04-07 10:00:00".to_string(),
-        };
+    fn update_rejects_conflicting_options() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source.md");
+        fs::write(&source, "body").unwrap();
 
-        let rendered = service.render_markdown(&memory).unwrap();
-        assert!(rendered.contains("title: title"));
-        assert!(rendered.contains("source: /tmp/src.md"));
-        assert!(rendered.ends_with("\n\nbody"));
-    }
-
-    #[test]
-    fn search_rejects_blank_query() {
-        let (_, service) = service();
-        let error = service.search("   ", SearchOptions::default()).unwrap_err();
-        assert!(matches!(error, MemoirError::EmptyQuery));
+        let service = init_service(dir.path());
+        let entry = service
+            .add(AddRequest {
+                filepath: source,
+                title: "Title".to_string(),
+                summary: None,
+                date: Some("2026-04-08 21:00:00".to_string()),
+                category: None,
+            })
+            .unwrap();
+        let error = service
+            .update(
+                &entry.id,
+                UpdateRequest {
+                    title: None,
+                    summary: Some("x".to_string()),
+                    clear_summary: true,
+                    date: None,
+                    category: None,
+                    clear_category: false,
+                    filepath: None,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, MemoirError::ConflictingOptions { .. }));
     }
 }
