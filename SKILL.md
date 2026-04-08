@@ -33,7 +33,7 @@ Do not use this skill for:
 
 ## Preferred Workflow
 
-1. Run `memoir search --keywords ...` to discover relevant paths.
+1. Run `memoir search kw1 kw2 ...` to discover relevant paths.
 2. Read the returned `.memoir/.../*.md` path directly.
 3. If editing by hand, run `memoir check` afterward.
 4. Use `memoir add` for new memories and `memoir update` for controlled edits.
@@ -53,7 +53,7 @@ memoir add \
 Search and inspect paths:
 
 ```bash
-memoir search --keywords borrow checker --limit 5
+memoir search borrow checker --limit 5
 memoir list --category rust --sort-by date
 ```
 

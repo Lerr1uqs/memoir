@@ -90,8 +90,8 @@ memoir list --category rust --sort-by date --limit 20
 搜索正文：
 
 ```bash
-memoir search --keywords borrow checker
-memoir search --keywords borrow checker --category rust --limit 10
+memoir search borrow checker
+memoir search borrow checker --category rust --limit 10
 ```
 
 更新：
@@ -122,7 +122,7 @@ memoir check
 
 推荐工作流：
 
-1. 用 `memoir search --keywords ...` 找候选记忆
+1. 用 `memoir search kw1 kw2 ...` 找候选记忆
 2. 从输出里的 `path` 直接 `cat` 文件
 3. 直接编辑 `.memoir/**/*.md`
 4. 执行 `memoir check`

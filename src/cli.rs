@@ -94,7 +94,7 @@ struct UpdateArgs {
 
 #[derive(Debug, Args)]
 struct SearchArgs {
-    #[arg(long, num_args = 1..)]
+    #[arg(required = true, num_args = 1.., value_name = "KEYWORD")]
     keywords: Vec<String>,
     #[arg(long, default_value_t = 20)]
     limit: usize,

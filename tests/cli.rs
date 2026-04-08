@@ -81,7 +81,7 @@ fn cli_init_add_list_search_and_remove_round_trip() {
     Command::cargo_bin("memoir")
         .unwrap()
         .current_dir(dir.path())
-        .args(["search", "--keywords", "borrow"])
+        .args(["search", "borrow"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Borrow checker note (score:"))
@@ -167,7 +167,7 @@ fn cli_update_moves_category_and_replaces_body() {
         .stdout(predicate::str::contains("已更新: Updated"))
         .stdout(predicate::str::contains("    路径: .memoir/published/final/"));
 
-    let search_stdout = stdout_of(&dir, &["search", "--keywords", "omega"]);
+    let search_stdout = stdout_of(&dir, &["search", "omega"]);
     assert!(search_stdout.contains("Updated"));
     assert!(!search_stdout.contains("Initial"));
 }
@@ -236,6 +236,43 @@ fn cli_list_supports_sorting_and_category_filter() {
 }
 
 #[test]
+fn cli_search_accepts_multiple_positional_keywords() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("one.md"), "borrow checker flow").unwrap();
+    std::fs::write(dir.path().join("two.md"), "ownership transfer only").unwrap();
+
+    stdout_of(&dir, &["init"]);
+    stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "one.md",
+            "--title",
+            "One",
+            "--date",
+            "2026-04-08 21:00:00",
+        ],
+    );
+    stdout_of(
+        &dir,
+        &[
+            "add",
+            "--filepath",
+            "two.md",
+            "--title",
+            "Two",
+            "--date",
+            "2026-04-08 21:05:00",
+        ],
+    );
+
+    let stdout = stdout_of(&dir, &["search", "borrow", "ownership", "--limit", "1"]);
+    assert!(stdout.contains("(score:"));
+    assert!(stdout.contains("One") || stdout.contains("Two"));
+}
+
+#[test]
 fn cli_check_reports_precise_errors() {
     let dir = tempdir().unwrap();
     stdout_of(&dir, &["init"]);
@@ -298,7 +335,7 @@ fn cli_long_sequence_multiple_rounds_stay_consistent() {
     );
     let second_id = added_id(&second);
 
-    let initial_search = stdout_of(&dir, &["search", "--keywords", "thread", "--category", "ops"]);
+    let initial_search = stdout_of(&dir, &["search", "thread", "--category", "ops"]);
     assert!(initial_search.contains("One (score:"));
     assert!(initial_search.contains("Two (score:"));
 
@@ -317,7 +354,7 @@ fn cli_long_sequence_multiple_rounds_stay_consistent() {
         ],
     );
 
-    let repair_search = stdout_of(&dir, &["search", "--keywords", "repair"]);
+    let repair_search = stdout_of(&dir, &["search", "repair"]);
     assert!(repair_search.contains("One updated (score:"));
     assert!(!repair_search.contains("Two"));
 
